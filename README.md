@@ -2,6 +2,42 @@
   <img width="1000" src="./img/full-logo.svg">
 </p>
 
+MxGemmini
+====================================
+
+MxGemmini extends Gemmini with OCP microscaling (MX) floating point for mixed-precision ML workloads.
+
+**Formats.** MXFP4 (E2M1), MXFP6 (E3M2, E2M3), MXFP8 (E4M3, E5M2), with 32-element blocks sharing one scale. Any subset can be built, for activations and weights independently.
+
+| Act \ Wei | E2M1 | E3M2, E5M2 | E2M3, E4M3 |
+|---|---|---|---|
+| E2M1 | 4 | 4 | 2 |
+| E3M2, E5M2 | 4 | 4 | 2 |
+| E2M3, E4M3 | 2 | 2 | 1 |
+
+*MACs per PE per cycle.*
+
+**Features**
+- Fused PE: all 25 activation/weight pairings share one datapath.
+- Per-instruction format: precision travels with each instruction, so formats change without draining the array.
+- LUT projection (optional): FP6/FP8 stored as 4-bit codebook indices, run at the FP4 rate. FP6 without the LUT runs at the FP8 rate.
+- Scale-factor unit, on-chip requantizer (E8M0 or configurable scale formats) and a BF16 vector unit (softmax, SwiGLU).
+
+**Examples** (`chipyard/GemminiConfigs.scala`, `src/main/scala/gemmini/ConfigsMx.scala`)
+
+| Config | What it builds |
+|---|---|
+| `MxGemminiRocketConfig` | 16x16, FP4 + FP6 + FP8, LUT, VPU |
+| `MxNoLutGemminiRocketConfig` | same without the LUT |
+| `MxAllAsymGemminiRocketConfig` | all five formats, every pairing |
+| `MxE4M3Fp4E3M2LutBf16Dim32GemminiBoomBw2IF128Config` | 32x32 on BOOM, BF16 arithmetic |
+
+```shell
+cd software/gemmini-rocc-tests && ./build_rocc.sh mx
+cd ../../../../sims/vcs && make CONFIG=MxGemminiRocketConfig run-binary \
+    BINARY=../../generators/gemmini/software/gemmini-rocc-tests/build_rocc/mx/matmul_tiled_fp8_64x64-baremetal
+```
+
 Gemmini
 ====================================
 

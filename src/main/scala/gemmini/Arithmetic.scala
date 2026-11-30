@@ -36,10 +36,10 @@ object MxFloat {
     else MxConfig.mxGemmini
   }
 
-  // True if the build needs the QuantLut: any LUT-deprojected format (E3M2/E2M3/E5M2) or an E4M3/E2M3
-  // quad mode (9/10/11). FP4 and E4M3-single are fed and requantized as direct codes.
+  // True if the build needs the QuantLut: a natively decoded E3M2/E2M3/E5M2 or an E4M3/E2M3 quad mode (9/10/11).
+  // FP4, E4M3-single and widened E3M2 are fed and requantized as direct codes.
   def needsQuantLut(cfg: MxConfig): Boolean =
-    !(cfg.actFormats ++ cfg.weiFormats).subsetOf(Set(MxFormat.FP4, MxFormat.FP8_E4M3)) || cfg.hasMode9
+    !(cfg.actArrayFormats ++ cfg.weiArrayFormats).subsetOf(Set(MxFormat.FP4, MxFormat.FP8_E4M3)) || cfg.hasMode9
 }
 
 case class DummySInt(w: Int) extends Bundle {

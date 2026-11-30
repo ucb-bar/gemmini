@@ -806,12 +806,20 @@ class ExecuteController[T <: Data, U <: Data, V <: Data](xLen: Int, tagWidth: In
 
               if (use_mx_scaling) {
                 // direct FP6 operands are held as E4M3-single (fmt 0, alt 0); act_fp6/wgt_fp6 keep {direct, alt}
-                val d_a = MxCmdMode.fp6Direct(config_ex_rs1.activation_mx_format, config_ex_rs1.uselut.asBool)
-                val d_w = MxCmdMode.fp6Direct(config_ex_rs1.weight_mx_format, config_ex_rs1.uselut.asBool)
+                val d_a_req = MxCmdMode.fp6Direct(config_ex_rs1.activation_mx_format, config_ex_rs1.uselut.asBool)
+                val d_w_req = MxCmdMode.fp6Direct(config_ex_rs1.weight_mx_format, config_ex_rs1.uselut.asBool)
+                val d_o_req = MxCmdMode.fp6Direct(config_ex_rs1.output_mx_format, config_ex_rs1.uselut.asBool)
+                assert(mx_fp6_direct.B || !(d_a_req || d_w_req || d_o_req),
+                  "direct FP6 requested but FP6 is not a format of this config")
+                assert(lut.isDefined.B || !(config_ex_rs1.uselut.asBool && (config_ex_rs1.activation_mx_format === 1.U ||
+                  config_ex_rs1.weight_mx_format === 1.U || config_ex_rs1.output_mx_format === 1.U)),
+                  "LUT (quad-rate) FP6 requested but the QuantLut is not built (lut = None)")
+                val d_a = d_a_req && mx_fp6_direct.B
+                val d_w = d_w_req && mx_fp6_direct.B
                 val w_alt = (config_ex_rs1.mx_fp8_altfmt ^ config_ex_rs1.weight_altfmt_diff).asBool
                 mx_state.get.activation_mx_format := Mux(d_a, 0.U, config_ex_rs1.activation_mx_format)
                 mx_state.get.weight_mx_format := Mux(d_w, 0.U, config_ex_rs1.weight_mx_format)
-                val d_o = MxCmdMode.fp6Direct(config_ex_rs1.output_mx_format, config_ex_rs1.uselut.asBool)
+                val d_o = d_o_req && mx_fp6_direct.B
                 mx_state.get.output_mx_format := Mux(d_o, 0.U, config_ex_rs1.output_mx_format)
                 mx_state.get.uselut := config_ex_rs1.uselut
                 mx_state.get.act_fp6 := Cat(d_a, d_a && config_ex_rs1.mx_fp8_altfmt.asBool)

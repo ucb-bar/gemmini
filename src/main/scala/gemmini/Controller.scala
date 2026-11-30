@@ -249,8 +249,8 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
       case (a: MxFloat, w: MxFloat) if outer.config.use_mx_scaling =>
         val pe = MxFloat.peConfig(a, w)
         require(has_quant_lut || !MxFloat.needsQuantLut(pe),
-          s"lut = None but the mesh needs the QuantLut (act ${pe.actFormats.mkString(",")}, " +
-          s"wei ${pe.weiFormats.mkString(",")}, quad=${pe.hasMode9}); only FP4 / E4M3-single run without a LUT")
+          s"lut = None but the mesh needs the QuantLut (act ${pe.actArrayFormats.mkString(",")}, " +
+          s"wei ${pe.weiArrayFormats.mkString(",")}, quad=${pe.hasMode9}); only FP4 / E4M3-single / widened E3M2 run without a LUT")
         outer.config.lut.map(_.restrictedTo(pe.actFormats))
       case _ => outer.config.lut
     }
@@ -277,7 +277,8 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
       accType = outer.config.accType,
       weightStorageType = outer.config.weightStorageType,
       config = q,
-      flexScales = outer.config.mx_flex_scales
+      flexScales = outer.config.mx_flex_scales,
+      fp6Direct = outer.config.mx_fp6_direct
     ))
   }
 
@@ -933,7 +934,8 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
         val fp6 = Mux(ptag(3), ptag(11, 10), Mux(proj.bits.read_a,
           ex_controller.io.mx.get.act_fp6_out, ex_controller.io.mx.get.wgt_fp6_out))
         val raw_vec = proj.bits.data.asTypeOf(Vec(outer.config.meshColumns*outer.config.tileColumns, UInt(8.W)))
-        val spad_data_vec = VecInit(raw_vec.map(byte => Mux(fp6(1), Fp6ToE4M3(byte(5, 0), fp6(0)), byte)))
+        val spad_data_vec = if (outer.config.mx_fp6_direct)
+          VecInit(raw_vec.map(byte => Mux(fp6(1), Fp6ToE4M3(byte(5, 0), fp6(0)), byte))) else raw_vec
         def expand(laneW: Int, fmt: UInt): UInt = {
           val slotW = laneW / 2
           val out = WireInit(0.U(sp_width.W))
@@ -1092,8 +1094,8 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     }
   }
   // direct FP6 rides the E4M3-single path everywhere downstream; only the read expansion sees act_fp6/wgt_fp6
-  val fm_d_a = outer.config.use_mx_scaling.B && MxCmdMode.fp6Direct(fm_fmt_a_n, fm_ul_n)
-  val fm_d_w = outer.config.use_mx_scaling.B && MxCmdMode.fp6Direct(fm_fmt_w_n, fm_ul_n)
+  val fm_d_a = outer.config.mx_fp6_direct.B && MxCmdMode.fp6Direct(fm_fmt_a_n, fm_ul_n)
+  val fm_d_w = outer.config.mx_fp6_direct.B && MxCmdMode.fp6Direct(fm_fmt_w_n, fm_ul_n)
   raw_cmd_q.io.enq.bits.mx.foreach { m =>
     m.act := Mux(fm_d_a, 0.U, MxCmdMode.code(fm_fmt_a_n, fm_alt_a_n, fm_lut_a_n && e4m3QuadThroughput.B))
     m.wgt := Mux(fm_d_w, 0.U, MxCmdMode.code(fm_fmt_w_n, fm_alt_w_n, fm_lut_w_n && e4m3QuadThroughput.B))
@@ -1126,7 +1128,7 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     new ComputeRs(mvin_rows_bits, mvin_cols_bits, local_addr_t), new ComputeRs(mvin_rows_bits, mvin_cols_bits, local_addr_t),
     new MvoutSpadRs1(32, local_addr_t), new MvoutRs2(mvout_rows_bits, mvout_cols_bits, local_addr_t),
     vec_bypass = has_vpu || spad_requant_en, ld_bypass = use_mx_scaling, use_mx_scaling = use_mx_scaling,
-    lut_quad = e4m3QuadThroughput, defer_cfg_ex = loop_defer_config_ex && use_mx_scaling) }
+    lut_quad = e4m3QuadThroughput, overlap_switch = overlap_mx_format_switch && use_mx_scaling) }
 
   if (use_mx_scaling) {
     loop_matmul.io.activation_mx_format := ex_controller.io.mx.get.activation_mx_format_out

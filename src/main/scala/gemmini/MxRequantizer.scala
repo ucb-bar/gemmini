@@ -131,7 +131,8 @@ class MxRequantizer[T <: Data](
   meshColumns: Int, tileColumns: Int,
   accType: T, weightStorageType: T,
   config: GemminiRequantizerConfig,
-  flexScales: Boolean = false
+  flexScales: Boolean = false,
+  fp6Direct: Boolean = false   // build the direct FP6 output path
 )(implicit ev: Arithmetic[T]) extends Module {
 
   import ev._
@@ -180,7 +181,7 @@ class MxRequantizer[T <: Data](
   val lut_en_reg = RegInit(false.B)
   lut_en_reg := io.lut_en
   val out_fp6_reg = RegInit(0.U(2.W))   // quasi-static like lut_en
-  out_fp6_reg := io.out_fp6
+  out_fp6_reg := (if (fp6Direct) io.out_fp6 else 0.U)
 
   io.scaleMem_write.valid := false.B
   io.scaleMem_write.bits := DontCare

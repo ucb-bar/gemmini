@@ -1343,7 +1343,7 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
                  mvin_rs2_t: MvinRs2, preload_rs1_t: PreloadRs, preload_rs2_t: PreloadRs,
                  compute_rs1_t: ComputeRs, compute_rs2_t: ComputeRs, mvout_spad_rs1_t: MvoutSpadRs1, mvout_rs2_t: MvoutRs2,
                  vec_bypass: Boolean = false, ld_bypass: Boolean = false, use_mx_scaling: Boolean = true, lut_quad: Boolean = false,
-                 defer_cfg_ex: Boolean = false)
+                 overlap_switch: Boolean = false)
                 (implicit p: Parameters) extends Module {
   val iterator_bitwidth = 16
   val tilesPerMxBlock = MxGeom(block_size).T
@@ -1414,7 +1414,7 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
   io.i := loop_being_configured.max_i
   io.j := loop_being_configured.max_j
   io.k := loop_being_configured.max_k
-  // defer_cfg_ex: a config_ex that would wait for running loops is parked; it is emitted after the last compute
+  // overlap_switch: a config_ex that would wait for running loops is parked; it is emitted after the last compute
   // of earlier loops and before the first compute of later ones
   val pend_cfg = RegInit(false.B)
   val pend_bits = Reg(chiselTypeOf(cmd.bits))
@@ -1771,9 +1771,9 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
     val cfgx_pass = cmd.valid && loop_configured &&
       ((is_cfg_ex && !pend_cfg && exs_issued && ex_utilization < max_exs.U) ||
        (is_cfg_st && sts_issued && st_utilization < max_sts.U))
-    val pend_emit = defer_cfg_ex.B && pend_cfg && ex.io.idle && ex_utilization < max_exs.U &&
+    val pend_emit = overlap_switch.B && pend_cfg && ex.io.idle && ex_utilization < max_exs.U &&
       (0 until concurrent_loops).map(i => !pend_old(i) || loops(i).ex_completed).reduce(_ && _)
-    val pend_latch = defer_cfg_ex.B && cmd.valid && loop_configured && is_cfg_ex && !pend_cfg && !cfgx_pass
+    val pend_latch = overlap_switch.B && cmd.valid && loop_configured && is_cfg_ex && !pend_cfg && !cfgx_pass
     // while a config_ex is parked, only loads, config_ld and config_st pass ahead of it
     when (vec_pass || cfg_pass || ld_pass || cfgx_pass) {
       io.out.valid := true.B
@@ -1791,7 +1791,7 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
     when (cfgx_pass) { io.out.bits.from_matmul_fsm := true.B }
     when (cfgx_pass && is_cfg_ex && io.out.fire) { ex_utilization := ex_utilization +& 1.U -& io.ex_completed }
     when (cfgx_pass && is_cfg_st && io.out.fire) { st_utilization := st_utilization +& 1.U -& io.st_completed }
-    if (defer_cfg_ex) {
+    if (overlap_switch) {
       when (pend_latch) {
         pend_cfg := true.B
         pend_bits := cmd.bits
@@ -2182,12 +2182,12 @@ object LoopMatmul {
             mvin_rs2_t: MvinRs2, preload_rs1_t: PreloadRs, preload_rs2_t: PreloadRs,
             compute_rs1_t: ComputeRs, compute_rs2_t: ComputeRs, mvout_spad_rs1_t: MvoutSpadRs1, mvout_rs2_t: MvoutRs2,
             vec_bypass: Boolean = false, ld_bypass: Boolean = false, use_mx_scaling: Boolean = true, lut_quad: Boolean = false,
-            defer_cfg_ex: Boolean = false)
+            overlap_switch: Boolean = false)
            (implicit p: Parameters): (DecoupledIO[GemminiCmd], Bool, Vec[Bool], LoopMatmul) = {
     val mod = Module(new LoopMatmul(block_size, coreMaxAddrBits, rob_size, max_lds, max_exs, max_sts,
       max_addr, max_acc_addr, input_w, acc_w, dma_max_bytes,
       mvin_rs2_t, preload_rs1_t, preload_rs2_t, compute_rs1_t, compute_rs2_t, mvout_spad_rs1_t, mvout_rs2_t, vec_bypass, ld_bypass,
-      use_mx_scaling, lut_quad, defer_cfg_ex))
+      use_mx_scaling, lut_quad, overlap_switch))
     mod.io.in <> in
     mod.io.ld_completed := ld_completed
     mod.io.st_completed := st_completed

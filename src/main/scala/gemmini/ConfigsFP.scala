@@ -139,9 +139,7 @@ object GemminiFPConfigs {
     meshAccPrecisionList = Seq.fill(dim)(Float(8, 8)),
     has_vpu = true, vpu_params = gemmini.vpu.VpuParams(units = 2, lanes = dim, expSub = true, expSum = true),
     headerFileName = s"gemmini_params_bf16_dim${dim}_vpu.h")
-  lazy val BF16Dim8BaselineConfig  = bf16Dim(8)
   lazy val BF16Dim16BaselineConfig = bf16Dim(16)
-  lazy val BF16Dim32BaselineConfig = bf16Dim(32).copy(max_in_flight_mem_reqs = 64)   // as dim32E4M3VpuMxFPConfig
 
 
   val chipFP32Config = FP32DefaultConfig.copy(sp_capacity=CapacityInKilobytes(32), acc_capacity=CapacityInKilobytes(8), dataflow=Dataflow.WS,
@@ -239,22 +237,10 @@ class GemminiBF16Default8Config extends Config((site, here, up) => {
   )
 })
 
-//===========BFLOAT16 baselines for the MX builds (8x8, 16x16, 32x32)=========
-class GemminiBF16Dim8BaselineConfig extends Config((site, here, up) => {
-  case BuildRoCC => Seq((p: Parameters) => {
-    implicit val q = p; implicit val v = implicitly[ValName]
-    LazyModule(new Gemmini(GemminiFPConfigs.BF16Dim8BaselineConfig))
-  })
-})
+//===========BFLOAT16 16x16 baseline for the MX builds=========
 class GemminiBF16Dim16BaselineConfig extends Config((site, here, up) => {
   case BuildRoCC => Seq((p: Parameters) => {
     implicit val q = p; implicit val v = implicitly[ValName]
     LazyModule(new Gemmini(GemminiFPConfigs.BF16Dim16BaselineConfig))
-  })
-})
-class GemminiBF16Dim32BaselineConfig extends Config((site, here, up) => {
-  case BuildRoCC => Seq((p: Parameters) => {
-    implicit val q = p; implicit val v = implicitly[ValName]
-    LazyModule(new Gemmini(GemminiFPConfigs.BF16Dim32BaselineConfig))
   })
 })

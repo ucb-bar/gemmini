@@ -80,8 +80,8 @@ case class GemminiArrayConfig[T <: Data : Arithmetic, U <: Data, V <: Data](
                                                                              tlb_size: Int = 4,
                                                                              use_tlb_register_filter: Boolean = true,
                                                                              max_in_flight_mem_reqs: Int = 16,
-                                                                             // LoopMatmul parks a config_ex that would wait for running loops, so the next loop's loads overlap
-                                                                             loop_defer_config_ex: Boolean = false,
+                                                                             // MX only: LoopMatmul parks a precision-switch config_ex so the next loop's loads overlap the running loop
+                                                                             overlap_mx_format_switch: Boolean = true,
 
                                                                              ex_read_from_spad: Boolean = true,
                                                                              ex_read_from_acc: Boolean = true,
@@ -240,6 +240,11 @@ case class GemminiArrayConfig[T <: Data : Arithmetic, U <: Data, V <: Data](
   require(DIM >= 2, "the systolic array must have DIM of at least 2")
   require(!use_mx_scaling || scaleSize % DIM == 0, "mx block size needs to be multiple of DIM")
   lazy val mxGeom = MxGeom(DIM, scaleSize)
+  // FP6 listed as a format: always runs at the E4M3-single rate (widened); quad rate also needs the LUT
+  lazy val mx_fp6_direct: Boolean = use_mx_scaling && ((spatialArrayInputType, spatialArrayWeightType) match {
+    case (a: MxFloat, w: MxFloat) => val pe = MxFloat.peConfig(a, w)
+      (pe.actFormats ++ pe.weiFormats).contains(mxgen.MxFormat.FP6_E3M2)
+    case _ => false })
   // MX acc row = 2 C rows x 2R cols: at least one 32-wide MX block per C row at every DIM (DIM < 16 adds writes)
   if (use_mx_scaling) require(2 * mxGeom.R >= scaleSize,
     s"MX acc rows must hold >= $scaleSize cols per C row, got ${2 * mxGeom.R} at DIM $DIM")
