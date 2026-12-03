@@ -356,3 +356,6 @@ CLAUDE.md
 .claude/
 .mcp.json
 run_*.sh
+
+# npu-exploration (unlinked; kept locally)
+/npu-exploration/

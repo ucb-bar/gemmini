@@ -17,11 +17,13 @@ import freechips.rocketchip.regmapper.{RegField, RegReadFn, RegWriteFn}
 import freechips.rocketchip.tilelink.TLRegisterNode
 import org.chipsalliance.diplomacy.lazymodule.LazyModule
 
-class GemminiCmd(rob_entries: Int)(implicit p: Parameters) extends Bundle {
+class GemminiCmd(rob_entries: Int, has_mx: Boolean = false)(implicit p: Parameters) extends Bundle {
   val cmd = new RoCCCommand
   val rob_id = UDValid(UInt(log2Up(rob_entries).W))
   val from_matmul_fsm = Bool()
   val from_conv_fsm = Bool()
+  val mx = Option.when(has_mx)(new MxCmdMode)
+  def mxMode: MxCmdMode = mx.getOrElse(0.U.asTypeOf(new MxCmdMode))
 }
 
 class Gemmini[T <: Data : Arithmetic, U <: Data, V <: Data](val config: GemminiArrayConfig[T, U, V])
@@ -95,37 +97,9 @@ class Gemmini[T <: Data : Arithmetic, U <: Data, V <: Data](val config: GemminiA
 
   val node = if (config.use_dedicated_tl_port) tlNode else atlNode
 
-  // Standalone MMIO path to the requantizer endpoints; parent config attaches to pbus.
-  // Disabled in radiance builds (use_shared_ext_mem=true), which expose them as mx_io.
+  // Standalone scale-factor-out Put client; radiance builds (use_shared_ext_mem) expose it as mx_io instead.
   val use_mx_mmio = config.use_mx_scaling && !config.use_shared_ext_mem
-  // The requant-in regmap and requant-out Put client serve only the MMIO (GPU) requant path; the
-  // scale-factor-out client below is used by the matmul flow and is kept whenever use_mx_mmio.
-  val use_mx_mmio_requant = use_mx_mmio && config.has_mx_mmio_requant
-  val mx_mmio_node = Option.when(use_mx_mmio_requant) {
-    TLRegisterNode(
-      address     = Seq(AddressSet(config.mx_mmio_base.getOrElse(config.tl_ext_mem_base + 0x100000L), 0xfffL)),
-      device      = new SimpleDevice("gemmini-mx-mmio", Seq("ucbbar,gemmini-mx-mmio")),
-      beatBytes   = 8,
-      concurrency = 1)
-  }
-  // Push-side master for requantizer output: issues a TL Put to out.bits.address on each result.
-  val mx_requant_out_client = Option.when(use_mx_mmio_requant) {
-    val q = config.requantizer.get
-    val minBytes = q.numOutputLanes * q.minOutputBits / 8
-    val maxBytes = q.numOutputLanes * q.maxOutputBits / 8
-    TLClientNode(Seq(TLMasterPortParameters.v1(
-      clients = Seq(TLMasterParameters.v2(
-        name     = "gemmini-mx-requant-out",
-        sourceId = IdRange(0, 1 << q.outputIdBits),
-        emits    = TLMasterToSlaveTransferSizes(
-          putFull    = TransferSizes(minBytes, maxBytes),
-          putPartial = TransferSizes(minBytes, maxBytes)
-        )
-      ))
-    )))
-  }
-  // Push-side master for output scaling factors: gemmini issues fixed-width
-  // TL Puts whenever mx_requantizer.io.scaleMem_write fires.
+  // Scale-factor-out client: a TL Put per mx_requantizer.io.scaleMem_write fire
   val mx_scale_fac_out_client = Option.when(use_mx_mmio) {
     val s = config.scale_mem.get
     val dataBytes = s.ScaleMemWriteDataWidth / 8
@@ -141,9 +115,7 @@ class Gemmini[T <: Data : Arithmetic, U <: Data, V <: Data](val config: GemminiA
     )))
   }
 
-  // Pull-side master for funct-27 MX_LOAD_SCALES: issues 8-byte TL Gets from DRAM (addr in rs1)
-  // and replays them as scale-mem write beats. This is the only scale-mem write source in both the
-  // standalone and radiance (use_shared_ext_mem) builds.
+  // MX_LOAD_SCALES (funct 27) client: 8-byte TL Gets replayed as scale-mem write beats (the only scale-mem writer)
   val mx_scale_loader_slots = 8   // Gets in flight (one TL source + one 64B reorder slot each)
   val mx_scale_loader_client = Option.when(config.use_mx_scaling) {
     TLClientNode(Seq(TLMasterPortParameters.v1(
@@ -152,11 +124,9 @@ class Gemmini[T <: Data : Arithmetic, U <: Data, V <: Data](val config: GemminiA
         sourceId = IdRange(0, mx_scale_loader_slots))))))
   }
 
-  // Pull-side master for funct-29 MX_LOAD_LUT: issues 8-byte TL Gets from DRAM (addr in rs1),
-  // assembles num_luts*96b into the LUT buffer, and fires the selected requantizer lut port once.
-  // This is the only LUT write source in both the standalone and radiance builds. Not built without a
-  // QuantLut (lut = None): nothing would drive it, and MX_LOAD_LUT retires as a no-op instead.
-  val mx_lut_loader_slots = 8   // LUT-loader Gets in flight (one TL source each)
+  // MX_LOAD_LUT (funct 29) client: TL Gets assembled into the LUT buffer (the only LUT writer; absent without a QuantLut)
+  // Gets in flight: 32 once a weight half exceeds 32 codebooks
+  val mx_lut_loader_slots = if (config.lut.exists(_.numEntries.head > 64)) 32 else 16
   val mx_lut_loader_client = Option.when(config.use_mx_scaling && config.lut.isDefined) {
     TLClientNode(Seq(TLMasterPortParameters.v1(
       clients = Seq(TLMasterParameters.v1(
@@ -164,17 +134,7 @@ class Gemmini[T <: Data : Arithmetic, U <: Data, V <: Data](val config: GemminiA
         sourceId = IdRange(0, mx_lut_loader_slots))))))
   }
 
-  // Attach the MX nodes via the standard LazyRoCC hooks: slaves (LUT/requant regmap +
-  // scale window) <- stlNode (tile slave port); out clients -> tlNode -> sbus. In radiance only the
-  // two loader clients exist; the tile connects tlNode to its master port.
-  if (use_mx_mmio_requant) {
-    val mx_slave_xbar = TLXbar()
-    mx_slave_xbar := stlNode
-    // Fragmenter (not just a width widget) so the regmap advertises [1,64] upstream and stays
-    // homogeneous with DRAM for the gemmini DMA's TLB page lookup; it still sees <=8B beats.
-    mx_mmio_node.foreach      { _ := TLFragmenter(8, p(CacheBlockBytes)) := mx_slave_xbar }
-  }
-  mx_requant_out_client.foreach   { client => tlNode := TLBuffer() := client }
+  // MX clients attach via tlNode -> sbus; in Radiance only the two loaders exist
   mx_scale_fac_out_client.foreach { client => tlNode := TLBuffer() := client }
   mx_scale_loader_client.foreach  { client => tlNode := TLBuffer() := client }
   mx_lut_loader_client.foreach    { client => tlNode := TLBuffer() := client }
@@ -256,7 +216,7 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
 
   // Counters
   val counters = Module(new CounterController(outer.config.num_counter, outer.xLen))
-  io.resp <> counters.io.out  // Counter access command will be committed immediately
+  // io.resp: counter responses arbitrated with QUEUE_FREE responses (at raw_cmd_q below)
   counters.io.event_io.external_values(0) := 0.U
   counters.io.event_io.event_signal(0) := false.B
   counters.io.in.valid := false.B
@@ -288,19 +248,16 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
   val load_controller = withClock (gated_clock) { Module(new LoadController(outer.config, coreMaxAddrBits, local_addr_t)) }
   val store_controller = withClock (gated_clock) { Module(new StoreController(outer.config, coreMaxAddrBits, local_addr_t)) }
   val ex_controller = withClock (gated_clock) { Module(new ExecuteController(xLen, tagWidth, outer.config)) }
-  // lut = None still builds the requantizer, just without the QuantLut (no LUT caches / nearest finders),
-  // so the mesh may only support direct-coded formats (FP4, E4M3-single). Checked here, on the final config,
-  // since base templates (e.g. Radiance's defaultMxFPConfig) fill in lut later via copy.
+  // lut = None builds the requantizer without a QuantLut (direct formats only); checked on the final config
   val has_quant_lut = outer.config.lut.isDefined
-  // LUT config handed to the requantizer: the act_out nearest finders are restricted to the formats the
-  // activation operand can take (an E4M3-only mesh builds only the E4M3 finder).
+  // act_out nearest finders are limited to the activation's formats
   val lut_config_for_requant: Option[GemminiLUTConfig] =
     (outer.config.spatialArrayInputType, outer.config.spatialArrayWeightType) match {
       case (a: MxFloat, w: MxFloat) if outer.config.use_mx_scaling =>
         val pe = MxFloat.peConfig(a, w)
         require(has_quant_lut || !MxFloat.needsQuantLut(pe),
-          s"lut = None but the mesh needs the QuantLut (act ${pe.actFormats.mkString(",")}, " +
-          s"wei ${pe.weiFormats.mkString(",")}, quad=${pe.hasMode9}); only FP4 / E4M3-single run without a LUT")
+          s"lut = None but the mesh needs the QuantLut (act ${pe.actArrayFormats.mkString(",")}, " +
+          s"wei ${pe.weiArrayFormats.mkString(",")}, quad=${pe.hasMode9}); only FP4 / E4M3-single / widened E3M2 run without a LUT")
         outer.config.lut.map(_.restrictedTo(pe.actFormats))
       case _ => outer.config.lut
     }
@@ -325,8 +282,10 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
       meshColumns = outer.config.meshColumns,
       tileColumns = outer.config.tileColumns,
       accType = outer.config.accType,
-      weightTypeProjected = outer.config.weightTypeProjected,
-      config = q  
+      weightStorageType = outer.config.weightStorageType,
+      config = q,
+      flexScales = outer.config.mx_flex_scales,
+      fp6Direct = outer.config.mx_fp6_direct
     ))
   }
 
@@ -343,176 +302,42 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     req.io.act_lut_half := ex_controller.io.mx.get.act_lut_half
     req.io.wgt_lut_halved := ex_controller.io.mx.get.wgt_lut_halved
     req.io.wgt_lut_half := ex_controller.io.mx.get.wgt_lut_half
-    // Thread the residency flag; the transposed act-write port defaults idle (the
-    // scale_mem_write_act mux below drives its ready).
+    req.io.wgt_lut_kblock := ex_controller.io.mx.get.wgt_lut_kblock
+    req.io.lut_slots := ex_controller.io.mx.get.lut_slots
+    // thread the residency flag; the transposed act-write port defaults idle
     req.io.scale_resident := ex_controller.io.mx.get.scale_resident
     req.io.scale_read_act_sel := ex_controller.io.mx.get.scaleMemCntl.scale_mem_read_act_sel
     req.io.scaleMem_write_act_resident.ready := false.B
     // E4M3-quad requant output (4-bit LUT) vs E4M3-single (8-bit): both output format0/altfmt0, split by lut_en.
     req.io.lut_en := ex_controller.io.mx.get.lut_en_out || sr_lut_active
+    req.io.out_fp6 := ex_controller.io.mx.get.out_fp6_out   // direct FP6 out: FP6 codes on the 8-bit egress
     req.io.linear_scales := false.B
     req.io.linear_gn := 0.U
     req.io.linear_m := 0.U
     req.io.linear_base := 0.U
     req.io.linear_resident := false.B
-    req.io.linear_pairs := false.B
     req.io.quant_mode.valid := false.B
     req.io.quant_mode.bits := 0.U
     req.io.sr_tag_in := false.B
   }
 
 
-  // Radiance-side requantizer ports. Scale-mem and LUT contents are not part of mx_io: they are
-  // loaded only by the funct-27/29 DMA loaders (see mx_scale_loader_client / mx_lut_loader_client).
+  // Radiance-side scale-factor port; scale-mem and LUT contents load only via the funct-27/29 loaders
   val mx_io = Option.when(outer.config.use_mx_scaling && outer.config.use_shared_ext_mem) {
     require(outer.config.requantizer.isDefined, "requantizer needs to be defined if using mx_scaling")
-    val q = outer.config.requantizer.get
     val s = outer.config.scale_mem.get
 
     IO(new Bundle {
-      val requant_in_gpu = Flipped(Decoupled(new RequantizerInBundle(q.numGPUInputLanes, q.inputBits)))
-      val requant_out = Decoupled(new RequantizerOutBundle(q.numOutputLanes, q.maxOutputBits))
       val scale_factor_out = Decoupled(new ScalingFactorPutReq(s.ScaleMemWriteAddrWidth, s.ScaleMemWriteDataWidth))
     })
   }
 
   val sfout_outstanding = WireDefault(0.U(5.W))   // scale-factor-out Puts awaiting their D ack
-  val (mmio_requant_in_gpu, mmio_requant_out, mmio_scale_factor_out) =
+  val mmio_scale_factor_out =
     if (outer.use_mx_mmio) {
       val s = outer.config.scale_mem.get
-      val q = outer.config.requantizer.get
 
-      // ------ helper: latch a flat dataW-bit reg from N×64-bit MMIO writes ------
-      def dataRegFields(base: Int, data_reg: UInt, dataW: Int, offset: Int)
-        : Seq[(Int, Seq[RegField])] = {
-        val data_words = (dataW + 63) / 64
-        Seq.tabulate(data_words) { i =>
-          val hi = math.min(dataW - 1, 64 * (i + 1) - 1)
-          val lo = 64 * i
-          val width = hi - lo + 1
-          (base + offset + 8 * i) -> Seq(RegField(width,
-            RegReadFn(data_reg(hi, lo)),
-            RegWriteFn((wvalid, wdata) => {
-              when (wvalid) {
-                data_reg := (data_reg & ~(((BigInt(1) << width) - 1).U << lo.U).asUInt) |
-                            (wdata(width - 1, 0) << lo.U).asUInt
-              }
-              true.B
-            })))
-        }
-      }
-
-      def goField(base: Int, offset: Int, staged: Bool): (Int, Seq[RegField]) = {
-        (base + offset) -> Seq(RegField(1,
-          RegReadFn(staged),
-          RegWriteFn((wvalid, _) => {
-            when (wvalid && !staged) { staged := true.B }
-            !staged
-          })))
-      }
-
-      // ------ requantizer-in port (data Vec + address + dataType + go) ------
-      def requantInPort(base: Int): (DecoupledIO[RequantizerInBundle], Seq[(Int, Seq[RegField])]) = {
-        val numLanes = q.numGPUInputLanes
-        val laneBits = q.inputBits
-        val dataW    = numLanes * laneBits
-        val w = Wire(Decoupled(new RequantizerInBundle(numLanes, laneBits)))
-
-        val staged    = RegInit(false.B)
-        val addr_reg  = RegInit(0.U(32.W))
-        val dtype_reg = RegInit(0.U(2.W))
-        val data_reg  = RegInit(0.U(dataW.W))
-
-        w.valid         := staged
-        w.bits.address  := addr_reg
-        w.bits.dataType := dtype_reg.asTypeOf(RequantizerDataType())
-        w.bits.data     := data_reg.asTypeOf(Vec(numLanes, UInt(laneBits.W)))
-        when (w.fire) { staged := false.B }
-
-        val fields = Seq(
-          (base + 0x000) -> Seq(RegField(32, addr_reg)),
-          (base + 0x008) -> Seq(RegField(2, dtype_reg)),
-          goField(base, 0x030, staged)
-        ) ++ dataRegFields(base, data_reg, dataW, 0x010)
-
-        (w, fields)
-      }
-
-      // ------ LUT write port (data Vec only, no addr/dtype) ------
-      def lutPort(base: Int, idx: Int): (DecoupledIO[QuantLutWriteBundle], Seq[(Int, Seq[RegField])]) = {
-        val (numEntries, numBits) = outer.config.lut.get(idx)
-        val dataW = numEntries * numBits
-        val w = Wire(Decoupled(new QuantLutWriteBundle(numEntries, numBits)))
-
-        val staged   = RegInit(false.B)
-        val data_reg = RegInit(0.U(dataW.W))
-
-        w.valid     := staged
-        w.bits.data := data_reg.asTypeOf(Vec(numEntries, UInt(numBits.W)))
-        when (w.fire) { staged := false.B }
-
-        val data_words   = (dataW + 63) / 64
-        val go_offset = data_words * 8  // immediately after the data block
-
-        val fields = Seq(
-          goField(base, go_offset, staged)
-        ) ++ dataRegFields(base, data_reg, dataW, 0x000)
-
-        (w, fields)
-      }
-
-      // ------ requant-out (push: gemmini issues TL Puts via mx_requant_out_client) ------
-      val rout_wire = Option.when(outer.use_mx_mmio_requant) {
-        val numLanes = q.numOutputLanes
-        val laneBits = q.maxOutputBits
-        val w = Wire(Flipped(Decoupled(new RequantizerOutBundle(numLanes, laneBits))))
-
-        val (node, edge) = outer.mx_requant_out_client.get.out.head
-        val fullWidth = q.numOutputLanes
-        val halfWidth = q.numOutputLanes / 2
-        val beatBytes  = node.params.dataBits / 8
-        val nBeatsFull = (fullWidth + beatBytes - 1) / beatBytes
-        val nBeatsHalf = (halfWidth + beatBytes - 1) / beatBytes
-
-        // Accept-then-burst: latch the request, then drive the (possibly multibeat) Put from the latched
-        // copy, holding one source across all beats (TL forbids the source changing mid-burst) and slicing
-        // data per beat. Latching also keeps w.ready off w.bits, avoiding a combinational loop.
-        val busy   = RegInit(false.B)
-        val req    = Reg(new RequantizerOutBundle(numLanes, laneBits))
-        val beat   = RegInit(0.U(log2Ceil(nBeatsFull + 1).W))
-        val source = RegInit(0.U(q.outputIdBits.W))
-        w.ready := !busy
-        when (w.fire) { req := w.bits; busy := true.B; beat := 0.U }
-
-        val isFP4 = req.dataType === RequantizerDataType.FP4 || req.dataType === RequantizerDataType.FP6
-        val putData = Mux(isFP4,
-          Mux(req.address(log2Ceil(halfWidth)),
-            (req.data(halfWidth - 1, 0) << halfWidth).asTypeOf(UInt(fullWidth.W)),
-            req.data),
-          req.data)
-        val dataVec = putData.asTypeOf(Vec(nBeatsFull, UInt((beatBytes * 8).W)))
-        val last = beat === Mux(isFP4, (nBeatsHalf - 1).U, (nBeatsFull - 1).U)
-        // A Put narrower than the beat must sit in the lanes its address selects; putData already
-        // places the FP4 half within fullWidth, so shift by the fullWidth-granular beat offset.
-        val beatData = if (fullWidth < beatBytes)
-          (putData.pad(beatBytes * 8) << (Cat(req.address(log2Ceil(beatBytes) - 1, log2Ceil(fullWidth)),
-                                              0.U(log2Ceil(fullWidth).W)) << 3))(beatBytes * 8 - 1, 0)
-        else dataVec(beat)
-        node.a.valid     := busy
-        node.a.bits      := edge.Put(fromSource = source, toAddress = req.address,
-                              lgSize = Mux(isFP4, log2Ceil(halfWidth).U, log2Ceil(fullWidth).U),
-                              data = dataVec(0))._2
-        node.a.bits.data := beatData
-        node.d.ready     := true.B
-        when (busy && node.a.fire) {
-          beat := beat + 1.U
-          when (last) { busy := false.B; beat := 0.U; source := source + 1.U }
-        }
-        w
-      }
-
-      // ------ scale-factor-out (push: gemmini issues fixed-size TL Puts) ------
-      // Fires a TL Put on every w.fire from mx_requantizer.io.scaleMem_write.
+      // ------ scale-factor-out: a TL Put per scaleMem_write fire ------
       val sfout_wire = {
         val w = Wire(Flipped(Decoupled(new ScalingFactorPutReq(
           s.ScaleMemWriteAddrWidth, s.ScaleMemWriteDataWidth))))
@@ -522,12 +347,13 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
         val beatBytes = node.params.dataBits / 8
         val nBeats    = (dataBytes + beatBytes - 1) / beatBytes
 
-        // Accept-then-burst (see rout_wire).
+        // latch the request, then burst the Put from the latched copy (one source for all beats)
         val busy   = RegInit(false.B)
         val req    = Reg(new ScalingFactorPutReq(s.ScaleMemWriteAddrWidth, s.ScaleMemWriteDataWidth))
         val beat   = RegInit(0.U(log2Ceil(nBeats + 1).W))
         val source = RegInit(0.U(4.W))
-        w.ready := !busy
+        val inflight = RegInit(0.U(16.W))   // sources awaiting their AccessAck
+        w.ready := !busy && !inflight(source)
         when (w.fire) { req := w.bits; busy := true.B; beat := 0.U }
 
         val dataVec = req.data.asTypeOf(Vec(nBeats, UInt((beatBytes * 8).W)))
@@ -552,31 +378,26 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
           beat := beat + 1.U
           when (last) { busy := false.B; beat := 0.U; source := source + 1.U }
         }
-        val outstanding = RegInit(0.U(5.W))
-        outstanding := outstanding + (busy && node.a.fire && last).asUInt - node.d.fire.asUInt
-        sfout_outstanding := outstanding + busy.asUInt
+        inflight := (inflight | Mux(busy && node.a.fire && last, UIntToOH(source, 16), 0.U)) &
+          ~Mux(node.d.fire, UIntToOH(node.d.bits.source(3, 0), 16), 0.U)
+        sfout_outstanding := PopCount(inflight) + busy.asUInt
         w
       }
 
-      val rin_wire = Option.when(outer.use_mx_mmio_requant) {
-        val (w, fields) = requantInPort(0x080)
-        outer.mx_mmio_node.get.regmap(fields: _*)
-        w
-      }
-
-      (rin_wire, rout_wire, Some(sfout_wire))
+      Some(sfout_wire)
     } else {
-      (None, None, None)
+      None
     }
-  // ---- funct-27 MX_LOAD_SCALES: DMA loader (8-byte Gets from DRAM -> scale-mem write beats) ----
-  // Replays the (addr = i*8, data = little-endian 64b) beat sequence byte-identically to the CPU flat
-  // window. sel=1 -> weight port, sel=0 -> activation port (Spike polarity). Physical-only addressing.
+  // ---- MX_LOAD_SCALES (funct 27): 8-byte DRAM Gets -> scale-mem write beats; sel 1 = weight, 0 = act ----
   val scale_loader_busy = WireDefault(false.B)
+  val sc_lay_v = RegInit(false.B)   // the active scale load's own layout (loop loads), for the scale-mem writes
+  val sc_lay_q = RegInit(false.B)
   val scale_loader_landed = WireDefault(VecInit(Seq.fill(4)(true.B)))
   val scale_loader_ready = WireDefault(VecInit(Seq.fill(4)(true.B)))
   val scale_cfg_evt = WireDefault(0.U.asTypeOf(Valid(UInt(3.W))))   // from ex_controller
   val lut_half_ready = WireDefault(VecInit(Seq.fill(4)(false.B)))   // Cat(weight, half): LUT half LOADED and landed
-  val lut_cfg_evt = WireDefault(0.U.asTypeOf(Valid(UInt(4.W))))      // from ex_controller: Cat(w halved, a halved, w half, a half)
+  val lut_cfg_evt = WireDefault(0.U.asTypeOf(Valid(UInt(4.W))))   // Cat(w halved, a halved, w half, a half)
+  val half_busy = WireDefault(VecInit(Seq.fill(4)(false.B)))         // Cat(weight, half) still used by in-flight work
   val (scale_loader_w, scale_loader_act, scale_loader_start) = if (outer.config.use_mx_scaling) {
     val s = outer.config.scale_mem.get
     val (gnode, gedge) = outer.mx_scale_loader_client.get.out.head
@@ -592,6 +413,8 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
       val rows  = UInt(8.W)    // 0 or 1 = 1-D
       val pitch = UInt(24.W)   // DRAM bytes between rows (0 = contiguous)
       val gated = Bool()       // loop-managed: start only once the target half is FREE
+      val lay_v = Bool()       // the load's own scale layout (from its mode tag)
+      val lay_q = Bool()       // quad (32-wide) layout
     }))
     start.valid := false.B
     start.bits  := DontCare
@@ -601,9 +424,7 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     val w_out   = Wire(Decoupled(new ScalingFactorWriteReq(s.addrBits - 1, 8 * 8)))
     val act_out = Wire(Decoupled(new ScalingFactorWriteReq(s.addrBits - 1, 8 * 8)))
 
-    // Pipelined loader: up to nSlots aligned Gets (<= one 64B line) in flight. ScaleFactorMem packs
-    // consecutive 64-bit words into rows, so responses (any order) land in a per-slot reorder buffer and
-    // retire from the ring head in address order, one word/cycle.
+    // up to nSlots aligned Gets in flight; a per-slot reorder buffer retires words in address order, one per cycle
     val nSlots    = outer.mx_scale_loader_slots
     val lineWords = 8
     require(isPow2(nSlots))
@@ -631,13 +452,15 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     val head     = RegInit(0.U(slotW.W))   // next slot to retire
     val rw       = RegInit(0.U(3.W))       // word within the head slot
 
-    // Loop-managed half state, index sel*2 + half: FREE -(gated load starts)-> LOADED -(managed config
-    // selects it)-> INUSE -(a config selects the other half; ex has drained all older computes)-> FREE.
+    // half state (sel*2 + half): FREE -load-> LOADED -managed config-> INUSE -other half selected, ex drained-> FREE
     val hFree :: hLoaded :: hInUse :: Nil = Enum(3)
     val hstate = RegInit(VecInit(Seq.fill(4)(hFree)))
     val sq = start_q.bits
     val sq_x = Cat(sq.sel, sq.dest(12))
-    start_q.ready := state === sIdle && (!sq.gated || hstate(sq_x) === hFree)
+    // A gated load fetches at once (into the slot ring) and only retires into its half once that half is FREE
+    start_q.ready := state === sIdle
+    val wait_free = RegInit(false.B)
+    val cur_sx    = Reg(UInt(2.W))
     assert(!start_q.fire || (sq.addr(2, 0) === 0.U && sq.pitch(2, 0) === 0.U && sq.dest(2, 0) === 0.U),
       "MX scale loader: address, pitch and dest must be 8B-aligned")
     when (start_q.fire) {
@@ -650,7 +473,11 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
       rows_left  := Mux(sq.rows === 0.U, 0.U, sq.rows - 1.U)
       sel_r      := sq.sel
       out_word   := sq.dest >> 3
-      state      := Mux(sq.len(31, 3) === 0.U, sIdle, sRun)
+      state      := sRun
+      wait_free  := sq.gated
+      cur_sx     := sq_x
+      sc_lay_v   := sq.lay_v
+      sc_lay_q   := sq.lay_q
     }
     // Next row (a 1-cycle bubble per row).
     when (state === sRun && bytes_left === 0.U && rows_left =/= 0.U) {
@@ -660,8 +487,7 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
       rows_left  := rows_left - 1.U
     }
 
-    // Issue: largest aligned size (64/32/16/8B) that fits the remaining length, capped at the
-    // system cache block (radiance DRAM only accepts Gets up to CacheBlockBytes = 32B).
+    // largest aligned size (64/32/16/8B) that fits, capped at CacheBlockBytes
     val sizes     = Seq(64, 32, 16, 8).filter(_ <= p(CacheBlockBytes))
     require(sizes.nonEmpty, "MX scale loader: CacheBlockBytes must be >= 8")
     val fits      = sizes.map(sz => cur_addr(log2Ceil(sz) - 1, 0) === 0.U && bytes_left >= sz.U)
@@ -699,7 +525,7 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     }
 
     // Retire in address order from the head slot.
-    val head_rdy = s_valid(head) && s_done(head)
+    val head_rdy = s_valid(head) && s_done(head) && !wait_free
     w_out.valid       := head_rdy && sel_r
     act_out.valid     := head_rdy && !sel_r
     w_out.bits.addr   := out_word << 3
@@ -717,44 +543,52 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
       }
     }
 
-    when (state === sRun && bytes_left === 0.U && rows_left === 0.U && !s_valid.asUInt.orR) { state := sIdle }
 
     scale_loader_busy := state =/= sIdle || start_q.valid
 
-    // pending(sel*2 + half): loads into that half ENQUEUED (so a later CONFIG never races a load still in
-    // start_q) and not yet fully retired. landed = no pending loads.
-    // Gated loads count from dequeue: a queued one waits for FREE, so counting it earlier would stall the
-    // previous user's config (it waits for landed) -> deadlock.
+    // pending(sel*2 + half): loads enqueued but not retired (landed = 0); gated loads count from their claim, else
+    // they would stall the half's previous user (deadlock)
     val pending = RegInit(VecInit(Seq.fill(4)(0.U(3.W))))
     val half_r  = Reg(Bool())
     when (start_q.fire) { half_r := sq.dest(12) }
-    val done_now = state === sRun && bytes_left === 0.U && rows_left === 0.U && !s_valid.asUInt.orR
+    val done_now = state === sRun && !wait_free && bytes_left === 0.U && rows_left === 0.U && !s_valid.asUInt.orR
+    when (done_now) { state := sIdle }
+    when (wait_free && hstate(cur_sx) === hFree) { wait_free := false.B }
     for (x <- 0 until 4) {
       val inc = (start.fire && !start.bits.gated && Cat(start.bits.sel, start.bits.dest(12)) === x.U) ||
-                (start_q.fire && sq.gated && sq_x === x.U)
+                (wait_free && cur_sx === x.U && hstate(x) === hFree)
       val dec = done_now && Cat(sel_r, half_r) === x.U
       pending(x) := pending(x) + inc.asUInt - dec.asUInt
       scale_loader_landed(x) := pending(x) === 0.U
       scale_loader_ready(x)  := pending(x) === 0.U && hstate(x) === hLoaded
-      // Config: selected half -> INUSE (managed only); the other half of that sel -> FREE (a legacy config
-      // also frees, so mixing legacy and managed never deadlocks).
+      // config: selected half -> INUSE (managed); the sel's other half -> FREE (unmanaged configs free too)
       val cfg_half = scale_cfg_evt.bits(x / 2)
+      val retire = RegInit(false.B)   // deselected; FREE once no in-flight compute reads it
       when (scale_cfg_evt.valid) {
         when (cfg_half === (x % 2 == 1).B) {
           when (scale_cfg_evt.bits(2)) { hstate(x) := hInUse }
+          retire := false.B
         } .elsewhen (hstate(x) === hInUse) {
-          hstate(x) := hFree
+          retire := true.B
         }
+      } .elsewhen (retire && !half_busy(x)) {
+        hstate(x) := hFree
+        retire := false.B
       }
-      when (start_q.fire && sq.gated && sq_x === x.U) { hstate(x) := hLoaded }
+      when (wait_free && cur_sx === x.U && hstate(x) === hFree) { hstate(x) := hLoaded }
     }
     (Some(w_out), Some(act_out), Some(start))
   } else (None, None, None)
 
-  // ---- funct-29 MX_LOAD_LUT: DMA loader (8-byte Gets from DRAM -> one lutN_write bundle fire) ----
-  // Assembles num_luts*96b into the LUT buffer, then fires the selected requantizer lut port once.
-  // sel: 0 = B/weight -> lut0, 1 = A/act-in -> lut1, 2 = C/act-out -> lut2 (Spike polarity).
+  // ---- MX_LOAD_LUT (funct 29): DRAM Gets -> one lutN_write fire; sel 0 = weight, 1 = act-in, 2 = act-out ----
   val lut_loader_busy = WireDefault(false.B)
+
+  // mx_flex_scales: block-scale formats set by MX_SCALE_FMT; reset = E8M0 everywhere
+  val mx_scale_fmt = Option.when(outer.config.mx_flex_scales)(RegInit(0.U.asTypeOf(new MxScaleFmtCfg)))
+  mx_scale_fmt.foreach { r =>
+    spad.module.io.scale_fmt.get := r
+    mx_requantizer.foreach(_.flex_io.get := r)
+  }
 
   // Runtime LUT-usage flag: MX_LOAD_LUT sets it, MX_LUT_DISABLE clears it, default off.
   val mx_lut_en = RegInit(false.B)
@@ -765,8 +599,7 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
   ex_controller.io.act_lut_en := mx_lut_a_en
   ex_controller.io.weight_lut_en := mx_lut_b_en
 
-  // True on the E4M3-quad build (either operand lane is E4M3), which routes E4M3 (code0) operands through
-  // the LUT deproject (4-bit -> 2x8b E4M3) when lut_en is set.
+  // E4M3-quad build: E4M3 operands go through the LUT deproject (4-bit -> 2x8b) when lut_en is set
   private def isE4M3Lane(t: Any): Boolean = t match {
     case mf: MxFloat => mf.sigWidth >= 4 && mf.expWidth < 5
     case _ => false
@@ -779,7 +612,9 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     val beatBytes = gnode.params.dataBits / 8
     val nLanes    = math.max(beatBytes / 8, 1)
     val laneRegW  = if (nLanes > 1) log2Ceil(nLanes) else 1
-    val (numEntries, numBits) = outer.config.lut.get(0)
+    // sized for the largest table set (weight may hold more codebooks than act-in / act-out); a port takes its first ones
+    val numEntries = outer.config.lut.get.numEntries.max
+    val numBits    = outer.config.lut.get.numBits.max
     val bufWords  = (numEntries * numBits + 63) / 64   // 6144/64 = 96
 
     val start = Wire(Decoupled(new Bundle {
@@ -797,102 +632,133 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     val out = Wire(Decoupled(new QuantLutWriteBundle(numEntries, numBits)))
     out.valid := false.B
     out.bits  := DontCare
-    val sel_out = RegInit(0.U(2.W))
+    val sel_out = Wire(UInt(2.W))   // the firing context's port
 
-    // Up to nSlots Gets in flight (one TL source each), each the largest aligned size <= one bus beat (and
-    // <= CacheBlockBytes) that fits the remaining codebook, so every response is a single beat. The buffer is
-    // random access: a response writes its words at the word index remembered for its source (no reorder).
+    // up to nSlots single-beat Gets in flight; each response writes at the word index saved for its source
     val nSlots    = outer.mx_lut_loader_slots
     val slotW     = log2Ceil(nSlots)
     val wordW     = log2Ceil(bufWords + 1)
     val sizes     = Seq(64, 32, 16, 8).filter(sz => sz <= beatBytes && sz <= p(CacheBlockBytes))
     require(sizes.nonEmpty, "MX LUT loader: bus beat and CacheBlockBytes must be >= 8")
+    val halfWords = bufWords / 2
+    require(2 * halfWords == bufWords, "MX LUT loader: buffer must split into two contexts")
 
-    val sIdle :: sRun :: sFire :: Nil = Enum(3)
-    val state      = RegInit(sIdle)
-    val base       = Reg(UInt(coreMaxAddrBits.W))
-    val num_words  = Reg(UInt(wordW.W))
-    val issue_word = Reg(UInt(wordW.W))   // next word to request
-    val got_words  = Reg(UInt(wordW.W))   // words received
     val buffer     = Reg(Vec(bufWords, UInt(64.W)))
-    val ent_bits   = Reg(UInt(6.W))   // latched DRAM codebook entry width
     val s_busy     = RegInit(VecInit(Seq.fill(nSlots)(false.B)))
     val s_word     = Reg(Vec(nSlots, UInt(wordW.W)))           // first buffer word of the Get
     val s_nw       = Reg(Vec(nSlots, UInt(log2Ceil(nLanes + 1).W)))   // words in the Get
     val s_laneo    = Reg(Vec(nSlots, UInt(laneRegW.W)))        // its first lane within the beat
+    val s_ctx      = Reg(Vec(nSlots, UInt(1.W)))               // its load context
 
     gnode.a.valid := false.B
     gnode.a.bits  := DontCare
     gnode.d.ready := false.B
 
-    // Start queue: a gated load waits for its half here, so it never blocks the command stream (the commands
-    // that free the half are behind it). Loop-managed half state, index Cat(weight, half), as the scale loader's:
-    // FREE -(gated load starts)-> LOADED -(rs2[20] config selects it)-> INUSE -(a config selects the other half
-    // or is not LUT-managed; ex has drained all older computes)-> FREE.
+    // start queue: a gated load waits here for its half without blocking commands. Half state (Cat(weight, half)):
+    // FREE -load-> LOADED -rs2[20] config-> INUSE -other half / not LUT-managed, ex drained-> FREE
     val start_q = Queue(start, 4)
     val lq      = start_q.bits
     val hFree :: hLoaded :: hInUse :: Nil = Enum(3)
     val lstate  = RegInit(VecInit(Seq.fill(4)(hFree)))
     val lpend   = RegInit(VecInit(Seq.fill(4)(0.U(3.W))))
-    val lq_x    = Cat(lq.sel === 0.U, lq.half)
-    val cur_hm  = Reg(Bool())
-    val cur_h   = Reg(UInt(1.W))
-    val cur_g   = Reg(Bool())
-    val cur_x   = Cat(sel_out === 0.U, cur_h)
-    start_q.ready := state === sIdle && (!lq.gated || lstate(lq_x) === hFree)
+
+    // two load contexts (half_mode: half the buffer each; full: all of it), allocated and written in command order
+    val c_valid = RegInit(VecInit(Seq.fill(2)(false.B)))
+    val c_full  = Reg(Vec(2, Bool()))
+    val c_num   = Reg(Vec(2, UInt(wordW.W)))
+    val c_got   = Reg(Vec(2, UInt(wordW.W)))
+    val c_sel   = Reg(Vec(2, UInt(2.W)))
+    val c_eb    = Reg(Vec(2, UInt(6.W)))
+    val c_hm    = Reg(Vec(2, Bool()))
+    val c_h     = Reg(Vec(2, UInt(1.W)))
+    val c_g     = Reg(Vec(2, Bool()))
+    val c_wait  = RegInit(VecInit(Seq.fill(2)(false.B)))   // gated: not yet holding its half (FREE -> LOADED)
+    val alloc   = RegInit(0.U(1.W))   // next context to allocate
+    val fptr    = RegInit(0.U(1.W))   // next context to write (oldest)
+    val f_x     = Cat(c_sel(fptr) === 0.U, c_h(fptr))
+    sel_out := c_sel(fptr)
+
+    // Issue side: one load's Gets at a time, the next load starts as soon as this one's are all sent
+    val iss_busy   = RegInit(false.B)
+    val iss_ctx    = Reg(UInt(1.W))
+    val base       = Reg(UInt(coreMaxAddrBits.W))
+    val iss_num    = Reg(UInt(wordW.W))
+    val iss_base   = Reg(UInt(wordW.W))   // context's first buffer word
+    val issue_word = Reg(UInt(wordW.W))   // next word to request
+
+    val lq_words = ((lq.num * (lq.entry_bits << 1).asUInt) + 7.U) >> 3   // native DRAM codebooks -> u64 words
+    val can_alloc = Mux(lq.half_mode, !c_valid(alloc) && !(c_valid(~alloc) && c_full(~alloc)), !c_valid.asUInt.orR)
+    start_q.ready := !iss_busy && can_alloc
     assert(!start_q.fire || !lq.gated || (lq.sel <= 1.U && lq.half_mode), "MX LUT loader: gated loads are act-in / weight halves")
-    when (start_q.fire) {
+    assert(!start_q.fire || !lq.half_mode || lq_words <= halfWords.U, "MX LUT loader: a half load exceeds its context")
+    assert(!start_q.fire || lq.half_mode || lq_words <= bufWords.U, "MX LUT loader: a full load exceeds the LUT buffer")
+    when (start_q.fire && lq.num =/= 0.U) {
+      c_valid(alloc) := true.B
+      c_full(alloc)  := !lq.half_mode
+      c_num(alloc)   := lq_words
+      c_got(alloc)   := 0.U
+      c_sel(alloc)   := lq.sel
+      c_eb(alloc)    := lq.entry_bits
+      c_hm(alloc)    := lq.half_mode
+      c_h(alloc)     := lq.half
+      c_g(alloc)     := lq.gated
+      c_wait(alloc)  := lq.gated
+      iss_busy   := true.B
+      iss_ctx    := alloc
       base       := lq.addr
-      // native DRAM codebook = num_luts * 16 entries * entry_bits bits -> u64 words. FP6 6b=12B, E5M2 8b=16B.
-      num_words  := ((lq.num * (lq.entry_bits << 1).asUInt) + 7.U) >> 3
+      iss_num    := lq_words
+      iss_base   := Mux(lq.half_mode, alloc * halfWords.U, 0.U)
       issue_word := 0.U
-      got_words  := 0.U
-      sel_out    := lq.sel
-      ent_bits   := lq.entry_bits
-      cur_hm     := lq.half_mode
-      cur_h      := lq.half
-      cur_g      := lq.gated
-      state      := Mux(lq.num === 0.U, sIdle, sRun)
-      when (lq.gated) { lstate(lq_x) := hLoaded }
+      alloc      := ~alloc
     }
+    // the oldest context claims its half once FREE (in order, so two loads never claim the same half)
+    when (c_valid(fptr) && c_wait(fptr) && lstate(f_x) === hFree) { lstate(f_x) := hLoaded; c_wait(fptr) := false.B }
     for (x <- 0 until 4) {
       val (w, h) = (x / 2, x % 2)
-      val inc = start_q.fire && lq.gated && lq_x === x.U
-      val dec = out.fire && cur_g && cur_x === x.U
+      // pending from the claim, not the dequeue, so a queued load never holds its half's current user
+      val inc = c_valid(fptr) && c_wait(fptr) && lstate(f_x) === hFree && f_x === x.U
+      val dec = out.fire && c_g(fptr) && f_x === x.U
       lpend(x) := lpend(x) + inc.asUInt - dec.asUInt
       lut_half_ready(x) := lpend(x) === 0.U && lstate(x) === hLoaded
       // config: this memory's selected half -> INUSE; its other half -> FREE (also on a config not managing it)
       val halved = lut_cfg_evt.bits(2 + w)
       val sel_h  = lut_cfg_evt.bits(w)
+      val retire = RegInit(false.B)   // deselected; FREE once no in-flight read uses it
       when (lut_cfg_evt.valid) {
         when (halved && sel_h === h.U) {
           when (lstate(x) === hLoaded) { lstate(x) := hInUse }
+          retire := false.B
         } .elsewhen (lstate(x) === hInUse) {
-          lstate(x) := hFree
+          retire := true.B
         }
+      } .elsewhen (retire && !half_busy(x)) {
+        lstate(x) := hFree
+        retire := false.B
       }
     }
 
     val get_addr  = base + (issue_word << 3)
-    val left_b    = (num_words - issue_word) << 3
+    val left_b    = (iss_num - issue_word) << 3
     val fits      = sizes.map(sz => get_addr(log2Ceil(sz) - 1, 0) === 0.U && left_b >= sz.U)
     val issue_lg  = PriorityMux(fits, sizes.map(sz => log2Ceil(sz).U(3.W)))
     val issue_nw  = (1.U(7.W) << issue_lg) >> 3
     val free      = ~s_busy.asUInt
     val slot      = PriorityEncoder(free)
-    gnode.a.valid := state === sRun && issue_word =/= num_words && free.orR
+    gnode.a.valid := iss_busy && issue_word =/= iss_num && free.orR
     gnode.a.bits  := gedge.Get(fromSource = slot, toAddress = get_addr, lgSize = issue_lg)._2
     when (gnode.a.fire) {
       s_busy(slot)  := true.B
-      s_word(slot)  := issue_word
+      s_word(slot)  := iss_base + issue_word
       s_nw(slot)    := issue_nw
       s_laneo(slot) := (if (nLanes > 1) get_addr(log2Ceil(beatBytes) - 1, 3) else 0.U)
+      s_ctx(slot)   := iss_ctx
       issue_word    := issue_word + issue_nw
+      when (issue_word + issue_nw === iss_num) { iss_busy := false.B }
     }
 
     val dataLanes = gnode.d.bits.data.asTypeOf(Vec(nLanes, UInt(64.W)))
     val d_slot    = if (nSlots > 1) gnode.d.bits.source(slotW - 1, 0) else 0.U
-    gnode.d.ready := state === sRun
+    gnode.d.ready := true.B   // responses land in their context's buffer words
     when (gnode.d.fire) {
       for (w <- 0 until nLanes) {
         when (w.U < s_nw(d_slot)) {
@@ -900,14 +766,14 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
         }
       }
       s_busy(d_slot) := false.B
-      got_words      := got_words + s_nw(d_slot)
+      c_got(s_ctx(d_slot)) := c_got(s_ctx(d_slot)) + s_nw(d_slot)
     }
-    when (state === sRun && got_words === num_words) { state := sFire }
 
-    // Unpack the native codebook (16 entries of ent_bits each per table) into the physical LUT slots
-    // (rdataW = numBits/16), low-aligning narrow formats so storage is config-independent.
+    // unpack 16 entries per table into the LUT slots, low-aligning narrow formats
     val rdataW  = numBits / 16
-    val bufBits = buffer.asUInt
+    // the firing context's buffer region (context 1 = upper half, shifted down; half_mode reads the first half)
+    val bufBits = Mux(!c_full(fptr) && fptr === 1.U,
+      Cat(0.U((halfWords * 64).W), buffer.asUInt(bufWords * 64 - 1, halfWords * 64)), buffer.asUInt)
     def buildTables(ew: Int): UInt =
       Cat((0 until numEntries).reverse.map { t =>
         Cat((0 until 16).reverse.map { e =>
@@ -915,31 +781,31 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
           bufBits(lo + ew - 1, lo).pad(rdataW)
         })
       })
-    when (state === sFire) {
-      out.valid     := true.B
-      out.bits.data := (if (rdataW >= 8) Mux(ent_bits === 8.U, buildTables(8), buildTables(6))
-                        else buildTables(rdataW)).asTypeOf(Vec(numEntries, UInt(numBits.W)))
-      out.bits.entry_bits := ent_bits
-      out.bits.half_mode  := cur_hm
-      out.bits.half       := cur_h
-      when (out.fire) { state := sIdle }
-    }
+    out.valid     := c_valid(fptr) && c_got(fptr) === c_num(fptr) && !c_wait(fptr)
+    out.bits.data := (if (rdataW >= 8) Mux(c_eb(fptr) === 8.U, buildTables(8), buildTables(6))
+                      else buildTables(rdataW)).asTypeOf(Vec(numEntries, UInt(numBits.W)))
+    out.bits.entry_bits := c_eb(fptr)
+    out.bits.half_mode  := c_hm(fptr)
+    out.bits.half       := c_h(fptr)
+    when (out.fire) { c_valid(fptr) := false.B; fptr := ~fptr }
 
-    lut_loader_busy := state =/= sIdle || start_q.valid
+    lut_loader_busy := c_valid.asUInt.orR || iss_busy || start_q.valid
     (Some(out), Some(sel_out), Some(start))
   } else (None, None, None)
 
   if (outer.config.use_mx_scaling) {
     // scale-mem write source is the funct-27 DMA loader (idle -> valid=false, no spurious writes).
     spad.module.io.scale_mem_write_w.get   <> scale_loader_w.get
-    // Act-scale write source mux, arbitrated by activity: the requantizer's transposed act flush drives
-    // the port only while it has data (scale_resident && flush.valid); otherwise the funct-27 loader does,
-    // so an A-scale load is never blocked. The two are temporally disjoint in a chain.
+    spad.module.io.scale_wr_layout_w.get.valid := sc_lay_v
+    spad.module.io.scale_wr_layout_w.get.bits  := sc_lay_q
+    // act-scale write port: the requantizer's transposed flush while it has data, else the funct-27 loader
     locally {
       val sc_act_dst = spad.module.io.scale_mem_write_act.get
       val sc_act_res = mx_requantizer.get.io.scaleMem_write_act_resident
       val sc_act_ld  = scale_loader_act.get
       // valid only during a resident flush (matmul: CONFIG_SCALE_MEM resident bit; SPAD_REQUANT: its own bit)
+      spad.module.io.scale_wr_layout_act.get.valid := sc_lay_v && !sc_act_res.valid
+      spad.module.io.scale_wr_layout_act.get.bits  := sc_lay_q
       when (sc_act_res.valid) {
         sc_act_dst.valid := sc_act_res.valid
         sc_act_dst.bits  := sc_act_res.bits
@@ -952,43 +818,33 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
         sc_act_res.ready := false.B
       }
     }
-    // LUT write source: the funct-29 DMA loader fires the sel'd port; the other two stay idle.
-    // Without a QuantLut (lut = None) the requantizer has no LUT write ports and there is no loader.
+    // LUT write: the funct-29 loader fires the selected port; no ports without a QuantLut
     if (has_quant_lut) {
       val r0 = mx_requantizer.get.io.lut0_write.get
       val r1 = mx_requantizer.get.io.lut1_write.get
       val r2 = mx_requantizer.get.io.lut2_write.get
       Seq((r0, 0), (r1, 1), (r2, 2)).foreach { case (port, n) =>
         port.valid := lut_out.get.valid && (lut_out_sel.get === n.U)
-        port.bits  := lut_out.get.bits
+        port.bits.entry_bits := lut_out.get.bits.entry_bits
+        port.bits.half_mode  := lut_out.get.bits.half_mode
+        port.bits.half       := lut_out.get.bits.half
+        port.bits.data       := VecInit(port.bits.data.indices.map(i => lut_out.get.bits.data(i)(port.bits.data(0).getWidth - 1, 0)))
       }
       lut_out.get.ready := Mux(lut_out_sel.get === 0.U, r0.ready,
                            Mux(lut_out_sel.get === 1.U, r1.ready, r2.ready))
     }
 
-    // Requantizer in/out and output scale factors: raw ports for the radiance tile (mx_io), or the
-    // standalone MMIO regmap + push clients.
+    // Output scale factors: a raw port for the radiance tile (mx_io), or the standalone Put client.
     if (outer.config.use_shared_ext_mem) {
       val b = mx_io.get
-      mx_requantizer.get.io.requant_data_in_gpu <> b.requant_in_gpu
-      mx_requantizer.get.io.requant_data_out    <> b.requant_out
       b.scale_factor_out                        <> mx_requantizer.get.io.scaleMem_write
     } else {
-      if (outer.use_mx_mmio_requant) {
-        mx_requantizer.get.io.requant_data_in_gpu <> mmio_requant_in_gpu.get
-        mx_requantizer.get.io.requant_data_out    <> mmio_requant_out.get
-      } else {
-        mx_requantizer.get.io.requant_data_in_gpu.valid := false.B
-        mx_requantizer.get.io.requant_data_in_gpu.bits  := DontCare
-        mx_requantizer.get.io.requant_data_out.ready    := true.B
-      }
       mmio_scale_factor_out.get                 <> mx_requantizer.get.io.scaleMem_write
     }
 
     spad.module.io.enable_MXQuant := ex_controller.io.mx.get.enable_MXQuant
     store_controller.io.enable_wide_spad_write := !ex_controller.io.mx.get.enable_MXQuant
 
-    spad.module.io.weight_mx_format := ex_controller.io.mx.get.weight_mx_format_out
     spad.module.io.act_mx_format := ex_controller.io.mx.get.activation_mx_format_out
     spad.module.io.mx_multi_elem := ex_controller.io.mx.get.mx_multi_elem
     spad.module.io.mx_multi_elem_act := ex_controller.io.mx.get.mx_multi_elem_act
@@ -997,30 +853,27 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     spad.module.io.enable_MXQuant := false.B
     store_controller.io.enable_wide_spad_write := false.B
 
-    spad.module.io.weight_mx_format := 0.U
     spad.module.io.act_mx_format := 0.U
     spad.module.io.mx_multi_elem := false.B
     spad.module.io.mx_multi_elem_act := false.B
   }
 
 
-  /* 
+  /*
     Execute Controller - Controller - Spad
                             |
                       (MxRequantizer)
 
     read_projected : receives read request from execute controller (sp_width full)
-    sram_read_buffer : buffers the reads from spad (sp_width projected). 
-                       
-    If !mx_sel(bank) then wire sram_read_buffer to read_projected. Otherwise wire 
+    sram_read_buffer : buffers the reads from spad (sp_width projected).
+
+    If !mx_sel(bank) then wire sram_read_buffer to read_projected. Otherwise wire
     through mxrequantizer.
    */
 
-  // SPAD_REQUANT sequencer (drives the existing mx_requantizer; no new quantization logic). Its spad reads share the
-  // ex read ports; responses return in request order per bank, so a per-bank FIFO routes them back.
-  val sr = Option.when(has_spad_requant) {
-    // rows are STORAGE rows (sp_width_projected: BF16 data / packed codes as stored, read via read_projected); a LUT
-    // build's deprojected mesh-side row (sp_width) is wider and not involved
+  // SPAD_REQUANT sequencer: spad reads share the ex read ports; a per-bank FIFO routes responses back
+  val sr = Option.when(spad_requant_en) {
+    // rows are storage rows (sp_width_projected, via read_projected), not the wider deprojected mesh rows
     require(outer.config.use_mx_scaling && mx_requantizer.isDefined && Seq(32, 64, 128, 256).contains(sp_width_projected),
       "SPAD_REQUANT needs the MX requantizer and 4-, 8-, 16- or 32-byte spad rows")
     val rqio = mx_requantizer.get.io.mxacc_req
@@ -1048,12 +901,14 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
           ex_controller.io.mx.get.activation_mx_format_out,
           ex_controller.io.mx.get.weight_mx_format_out)
         val walt = Mux(read_projected(b).resp.bits.read_a,
-          ex_controller.io.mx.get.mx_fp8_altfmt_out,
+          ex_controller.io.mx.get.mx_fp8_altfmt_out && !ex_controller.io.mx.get.act_fp6_out(1),
           ex_controller.io.mx.get.weight_mx_altfmt_out)
         val oplut = Mux(read_projected(b).resp.bits.read_a, mx_lut_a_en, mx_lut_b_en)
-        mx_sel(b) := (opfmt === 1.U) ||
+        val tag = read_projected(b).resp.bits.lut_halves
+        // ex-issued reads carry their route (decided at issue with the compute's mode); others use the live formats
+        mx_sel(b) := Mux(tag(3), tag(2), (opfmt === 1.U) ||
           (opfmt === 0.U && walt) ||
-          (e4m3QuadThroughput.B && oplut && opfmt === 0.U && !walt)
+          (e4m3QuadThroughput.B && oplut && opfmt === 0.U && !walt))
       }
 
       // req to srams
@@ -1062,11 +917,10 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
 
       // resp from srams fp4/8
       read_projected(b).resp.bits.fromDMA := spad.module.io.srams.read(b).resp.bits.fromDMA
-      read_projected(b).resp.bits.weight_mx_format := spad.module.io.srams.read(b).resp.bits.weight_mx_format
-      read_projected(b).resp.bits.input_mx_format := spad.module.io.srams.read(b).resp.bits.input_mx_format
       // carry the operand-kind tag (aligned with the read data) to the requantizer/QuantLut
       read_projected(b).resp.bits.read_a := spad.module.io.srams.read(b).resp.bits.read_a
       read_projected(b).resp.bits.read_d := spad.module.io.srams.read(b).resp.bits.read_d
+      read_projected(b).resp.bits.lut_halves := spad.module.io.srams.read(b).resp.bits.lut_halves
       read_projected(b).resp.valid := spad.module.io.srams.read(b).resp.valid
       read_projected(b).resp.bits.data := spad.module.io.srams.read(b).resp.bits.data
       spad.module.io.srams.read(b).resp.ready := read_projected(b).resp.ready
@@ -1080,10 +934,15 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
 
       // FP8 mode: bypass requantizer
       when (useMxB) {
-        // Direct-path expansion, per operand: act uses inputType width + act fmt, weight uses weightType
-        // width + weight fmt. E4M3 -> low 8 of the lane; FP4 (dual 4-bit) -> low 4 of each half-lane.
+        // direct-path expansion per operand: E4M3 -> low 8 of the lane; FP4 -> low 4 of each half-lane
         val proj = read_projected(b).resp
-        val spad_data_vec = proj.bits.data.asTypeOf(Vec(outer.config.meshColumns*outer.config.tileColumns, UInt(8.W)))
+        val ptag = proj.bits.lut_halves
+        // direct FP6 (tagged fmt 0): each byte's low-6 code -> its exact E4M3 byte, then the E4M3-single expansion
+        val fp6 = Mux(ptag(3), ptag(11, 10), Mux(proj.bits.read_a,
+          ex_controller.io.mx.get.act_fp6_out, ex_controller.io.mx.get.wgt_fp6_out))
+        val raw_vec = proj.bits.data.asTypeOf(Vec(outer.config.meshColumns*outer.config.tileColumns, UInt(8.W)))
+        val spad_data_vec = if (outer.config.mx_fp6_direct)
+          VecInit(raw_vec.map(byte => Mux(fp6(1), Fp6ToE4M3(byte(5, 0), fp6(0)), byte))) else raw_vec
         def expand(laneW: Int, fmt: UInt): UInt = {
           val slotW = laneW / 2
           val out = WireInit(0.U(sp_width.W))
@@ -1094,16 +953,16 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
           }
           out
         }
+        // ex-issued reads carry their operand fmt (lut_halves[5:4]); others use the live formats
         val padded_data = Mux(proj.bits.read_a,
-          expand(outer.config.inputType.getWidth,  ex_controller.io.mx.get.activation_mx_format_out),
-          expand(outer.config.weightType.getWidth, ex_controller.io.mx.get.weight_mx_format_out))
+          expand(outer.config.inputType.getWidth,  Mux(ptag(3), ptag(5, 4), ex_controller.io.mx.get.activation_mx_format_out)),
+          expand(outer.config.weightType.getWidth, Mux(ptag(3), ptag(5, 4), ex_controller.io.mx.get.weight_mx_format_out)))
         sram_read_buffer(b).resp.valid := read_projected(b).resp.valid
         sram_read_buffer(b).resp.bits.data := padded_data
         sram_read_buffer(b).resp.bits.fromDMA := read_projected(b).resp.bits.fromDMA
-        sram_read_buffer(b).resp.bits.weight_mx_format := read_projected(b).resp.bits.weight_mx_format
-        sram_read_buffer(b).resp.bits.input_mx_format := read_projected(b).resp.bits.input_mx_format
         sram_read_buffer(b).resp.bits.read_a := read_projected(b).resp.bits.read_a
         sram_read_buffer(b).resp.bits.read_d := read_projected(b).resp.bits.read_d
+        sram_read_buffer(b).resp.bits.lut_halves := read_projected(b).resp.bits.lut_halves
         read_projected(b).resp.ready := sram_read_buffer(b).resp.ready
         mx_requantizer.get.io.spad_projected_data(b).resp.valid := false.B
         mx_requantizer.get.io.spad_projected_data(b).resp.bits := DontCare
@@ -1125,8 +984,7 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
           read_projected(b).req.bits.fromDMA := false.B
           read_projected(b).req.bits.read_a := false.B
           read_projected(b).req.bits.read_d := false.B
-          read_projected(b).req.bits.weight_mx_format := 0.U
-          read_projected(b).req.bits.input_mx_format := 0.U
+          read_projected(b).req.bits.lut_halves := 0.U
         }
         when (!order.io.enq.ready) {
           read_projected(b).req.valid := false.B
@@ -1192,20 +1050,67 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
   val unrolled_cmd = LoopUnroller(raw_risc_cmd, outer.config.meshRows * outer.config.tileRows)
   */
 
-  val reservation_station = withClock (gated_clock) { Module(new ReservationStation(outer.config, new GemminiCmd(reservation_station_entries))) }
+  val reservation_station = withClock (gated_clock) { Module(new ReservationStation(outer.config, new GemminiCmd(reservation_station_entries, outer.config.use_mx_scaling))) }
   counters.io.event_io.collect(reservation_station.io.counter)
 
   when (io.cmd.valid && io.cmd.bits.inst.funct === CLKGATE_EN && !io.busy) {
     clock_en_reg := io.cmd.bits.rs1(0)
   }
 
-  val raw_cmd_q = Module(new Queue(new GemminiCmd(reservation_station_entries), entries = 2))
-  raw_cmd_q.io.enq.valid := io.cmd.valid
-  io.cmd.ready := raw_cmd_q.io.enq.ready
+  val raw_cmd_q = Module(new Queue(new GemminiCmd(reservation_station_entries, outer.config.use_mx_scaling), entries = outer.config.cmd_queue_entries))
+  // QUEUE_FREE: answered here even when raw_cmd_q is full (never enqueued)
+  val is_qfree = io.cmd.bits.inst.funct === QUEUE_FREE
+  val qfree_resp = Module(new Queue(new RoCCResponse, 1))
+  qfree_resp.io.enq.valid := io.cmd.valid && is_qfree
+  qfree_resp.io.enq.bits.rd := io.cmd.bits.inst.rd
+  qfree_resp.io.enq.bits.data := outer.config.cmd_queue_entries.U - raw_cmd_q.io.count
+  val resp_arb = Module(new Arbiter(new RoCCResponse, 2))
+  resp_arb.io.in(0) <> counters.io.out  // counter access commands commit immediately
+  resp_arb.io.in(1) <> qfree_resp.io.deq
+  io.resp <> resp_arb.io.out
+  raw_cmd_q.io.enq.valid := io.cmd.valid && !is_qfree
+  io.cmd.ready := Mux(is_qfree, qfree_resp.io.enq.ready, raw_cmd_q.io.enq.ready)
   raw_cmd_q.io.enq.bits.cmd := io.cmd.bits
   raw_cmd_q.io.enq.bits.rob_id := DontCare
   raw_cmd_q.io.enq.bits.from_conv_fsm := false.B
   raw_cmd_q.io.enq.bits.from_matmul_fsm := false.B
+
+  // front mode tagger: config_ex / flat MX_LOAD_LUT / MX_LUT_DISABLE in program order; every command carries the result
+  val fm_fmt_a = RegInit(0.U(2.W)); val fm_alt_a = RegInit(false.B); val fm_lut_a = RegInit(false.B)
+  val fm_fmt_w = RegInit(0.U(2.W)); val fm_alt_w = RegInit(false.B); val fm_lut_w = RegInit(false.B)
+  val fm_fmt_a_n = WireDefault(fm_fmt_a); val fm_alt_a_n = WireDefault(fm_alt_a); val fm_lut_a_n = WireDefault(fm_lut_a)
+  val fm_fmt_w_n = WireDefault(fm_fmt_w); val fm_alt_w_n = WireDefault(fm_alt_w); val fm_lut_w_n = WireDefault(fm_lut_w)
+  val fm_ul = RegInit(false.B); val fm_ul_n = WireDefault(fm_ul)   // config_ex uselut (FP6: LUT vs direct)
+  if (outer.config.use_mx_scaling) {
+    val fc = io.cmd.bits
+    val cx = fc.rs1.asTypeOf(new ConfigExRs1(acc_scale_t_bits))
+    when (fc.inst.funct === CONFIG_CMD && fc.rs1(1, 0) === CONFIG_EX && !cx.set_only_strides) {
+      fm_fmt_a_n := cx.activation_mx_format; fm_alt_a_n := cx.mx_fp8_altfmt.asBool
+      fm_fmt_w_n := cx.weight_mx_format; fm_alt_w_n := (cx.mx_fp8_altfmt ^ cx.weight_altfmt_diff).asBool
+      fm_ul_n := cx.uselut.asBool
+    }
+    when (fc.inst.funct === MX_LOAD_LUT && !fc.rs2(42) && has_quant_lut.B) {
+      when (fc.rs2(33, 32) === 1.U) { fm_lut_a_n := true.B }
+      when (fc.rs2(33, 32) === 0.U) { fm_lut_w_n := true.B }
+    }
+    when (fc.inst.funct === MX_LUT_DISABLE) { fm_lut_a_n := false.B; fm_lut_w_n := false.B }
+    when (raw_cmd_q.io.enq.fire) {
+      fm_fmt_a := fm_fmt_a_n; fm_alt_a := fm_alt_a_n; fm_lut_a := fm_lut_a_n
+      fm_fmt_w := fm_fmt_w_n; fm_alt_w := fm_alt_w_n; fm_lut_w := fm_lut_w_n
+      fm_ul := fm_ul_n
+    }
+  }
+  // direct FP6 rides the E4M3-single path everywhere downstream; only the read expansion sees act_fp6/wgt_fp6
+  val fm_d_a = outer.config.mx_fp6_direct.B && MxCmdMode.fp6Direct(fm_fmt_a_n, fm_ul_n)
+  val fm_d_w = outer.config.mx_fp6_direct.B && MxCmdMode.fp6Direct(fm_fmt_w_n, fm_ul_n)
+  raw_cmd_q.io.enq.bits.mx.foreach { m =>
+    m.act := Mux(fm_d_a, 0.U, MxCmdMode.code(fm_fmt_a_n, fm_alt_a_n, fm_lut_a_n && e4m3QuadThroughput.B))
+    m.wgt := Mux(fm_d_w, 0.U, MxCmdMode.code(fm_fmt_w_n, fm_alt_w_n, fm_lut_w_n && e4m3QuadThroughput.B))
+    m.act_fp6 := Cat(fm_d_a, fm_d_a && fm_alt_a_n)
+    m.wgt_fp6 := Cat(fm_d_w, fm_d_w && fm_alt_w_n)
+    m.shared := false.B
+    m.slot := 0.U
+  }
 
   val raw_cmd = raw_cmd_q.io.deq
 
@@ -1214,7 +1119,7 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
   val max_sts = reservation_station_entries_st
   val (conv_cmd, loop_conv_unroller_busy) = if (has_loop_conv) withClock (gated_clock) { LoopConv(raw_cmd, reservation_station.io.conv_ld_completed, reservation_station.io.conv_st_completed, reservation_station.io.conv_ex_completed,
     meshRows*tileRows, coreMaxAddrBits, reservation_station_entries, max_lds, max_exs, max_sts, sp_banks * sp_bank_entries, acc_banks * acc_bank_entries,
-    inputTypeProjected.getWidth, accType.getWidth, dma_maxbytes,
+    inputStorageType.getWidth, accType.getWidth, dma_maxbytes,
     new ConfigMvinRs1(mvin_scale_t_bits, block_stride_bits, pixel_repeats_bits), new MvinRs2(mvin_rows_bits, mvin_cols_bits, local_addr_t),
     new ConfigMvoutRs2(acc_scale_t_bits, 32), new MvoutRs2(mvout_rows_bits, mvout_cols_bits, local_addr_t),
     new ConfigExRs1(acc_scale_t_bits), new PreloadRs(mvin_rows_bits, mvin_cols_bits, local_addr_t),
@@ -1225,33 +1130,49 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
 
   val (loop_cmd, loop_matmul_unroller_busy, loop_completed, loop_matmul) = withClock (gated_clock) { LoopMatmul(if (has_loop_conv) conv_cmd else raw_cmd, reservation_station.io.matmul_ld_completed, reservation_station.io.matmul_st_completed, reservation_station.io.matmul_ex_completed,
     meshRows*tileRows, coreMaxAddrBits, reservation_station_entries, max_lds, max_exs, max_sts, sp_banks * sp_bank_entries, acc_banks * acc_bank_entries,
-    inputTypeProjected.getWidth, accType.getWidth, dma_maxbytes, new MvinRs2(mvin_rows_bits, mvin_cols_bits, local_addr_t),
+    inputStorageType.getWidth, accType.getWidth, dma_maxbytes, new MvinRs2(mvin_rows_bits, mvin_cols_bits, local_addr_t),
     new PreloadRs(mvin_rows_bits, mvin_cols_bits, local_addr_t), new PreloadRs(mvout_rows_bits, mvout_cols_bits, local_addr_t),
     new ComputeRs(mvin_rows_bits, mvin_cols_bits, local_addr_t), new ComputeRs(mvin_rows_bits, mvin_cols_bits, local_addr_t),
     new MvoutSpadRs1(32, local_addr_t), new MvoutRs2(mvout_rows_bits, mvout_cols_bits, local_addr_t),
-    vec_bypass = has_vpu || has_spad_requant, ld_bypass = use_mx_scaling) }
-  
+    vec_bypass = has_vpu || spad_requant_en, ld_bypass = use_mx_scaling, use_mx_scaling = use_mx_scaling,
+    lut_quad = e4m3QuadThroughput, overlap_switch = overlap_mx_format_switch && use_mx_scaling) }
+
   if (use_mx_scaling) {
     loop_matmul.io.activation_mx_format := ex_controller.io.mx.get.activation_mx_format_out
     loop_matmul.io.mx_multi_elem := ex_controller.io.mx.get.mx_multi_elem
     loop_matmul.io.mx_multi_elem_act := ex_controller.io.mx.get.mx_multi_elem_act
-    loop_matmul.io.weight_mx_format := ex_controller.io.mx.get.weight_mx_format_out
     loop_matmul.io.output_mx_format := ex_controller.io.mx.get.output_MxFormat
+    // 8-bit requant codes (E4M3-single / direct FP6) vs 4-bit (FP4, LUT index): what a paired acc row stores as
+    loop_matmul.io.out_byte_codes := ex_controller.io.mx.get.output_MxFormat === 0.U &&
+      !ex_controller.io.mx.get.lut_en_out && !ex_controller.io.mx.get.out_altfmt_out
 
     ex_controller.io.mx.get.scale_landed := scale_loader_landed
     ex_controller.io.mx.get.scale_ready  := scale_loader_ready
     scale_cfg_evt := ex_controller.io.mx.get.scale_cfg
     ex_controller.io.mx.get.lut_ready := lut_half_ready
     lut_cfg_evt := ex_controller.io.mx.get.lut_cfg
+    half_busy := ex_controller.io.mx.get.half_busy
     loop_matmul.io.lut_granularity := ex_controller.io.mx.get.quant_lut_update_granularity
     mx_requantizer.get.io.loop_bound_i := ex_controller.io.mx.get.scaleMemCntl.loop_bound_i
     mx_requantizer.get.io.loop_bound_j := ex_controller.io.mx.get.scaleMemCntl.loop_bound_j
     mx_requantizer.get.io.loop_bound_k := ex_controller.io.mx.get.scaleMemCntl.loop_bound_k
+    // single weight: loop_bound_j counts DIM-col tiles (act-quad pairs and, on the universal layout, single x single)
+    mx_requantizer.get.io.pair := !ex_controller.io.mx.get.mx_multi_elem
+    // single act: rows arrive in pairs (2r, 2r+1 per acc row) over DIM-row tiles
+    mx_requantizer.get.io.rows_single_act := !ex_controller.io.mx.get.mx_multi_elem_act
 
-    store_controller.io.loop_bound_j := ex_controller.io.mx.get.loop_bounds.j
+    // act-quad x wei-single stores as quad x quad over col-tile pairs
+    val st_pair = ex_controller.io.mx.get.mx_multi_elem_act && !ex_controller.io.mx.get.mx_multi_elem
+    // single x single with shared_acc: stored as quad tiles over 2x2 tile groups (both pairings)
+    val st_shared = !ex_controller.io.mx.get.mx_multi_elem && !ex_controller.io.mx.get.mx_multi_elem_act
+    store_controller.io.loop_bound_j := Mux(st_pair, ex_controller.io.mx.get.loop_bounds.j >> 1, ex_controller.io.mx.get.loop_bounds.j)
     store_controller.io.activation_mx_type := ex_controller.io.mx.get.activation_mx_format_out
-    store_controller.io.mx_multi_elem := ex_controller.io.mx.get.mx_multi_elem
-    store_controller.io.mx_multi_elem_act := ex_controller.io.mx.get.mx_multi_elem_act
+    store_controller.io.mx_multi_elem := ex_controller.io.mx.get.mx_multi_elem || st_pair
+    // single x quad reads the shared (act-quad) acc layout
+    val st_ipair = ex_controller.io.mx.get.mx_multi_elem && !ex_controller.io.mx.get.mx_multi_elem_act
+    store_controller.io.mx_multi_elem_act := ex_controller.io.mx.get.mx_multi_elem_act || st_ipair
+    store_controller.io.acc_row_pair := st_ipair
+    store_controller.io.shared_acc := st_shared
     store_controller.io.output_mx_type := ex_controller.io.mx.get.output_MxFormat
 
     mx_requantizer.get.io.read_a := ex_controller.io.read_a
@@ -1268,23 +1189,24 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     spad.module.io.j := loop_matmul.io.j
     spad.module.io.k := loop_matmul.io.k
     spad.module.io.output_mx_format := ex_controller.io.mx.get.output_MxFormat
-    spad.module.io.mx_fp8_altfmt := ex_controller.io.mx.get.mx_fp8_altfmt_out
+    spad.module.io.mx_fp8_altfmt := ex_controller.io.mx.get.out_altfmt_out   // output sub-format (direct FP6 masked)
     spad.module.io.mx_lut_en := ex_controller.io.mx.get.lut_en_out
   } else {
-    // Non-MX build: ex_controller.io.mx and mx_requantizer are absent, so drive
-    // the (unconditional) MX ports on loop_matmul/store_controller/spad to inert
-    // defaults. The loop counters still come from loop_matmul, which always has them.
+    // Non-MX: drive the MX ports to inert defaults
     loop_matmul.io.activation_mx_format := 0.U
     loop_matmul.io.lut_granularity := 0.U
-    loop_matmul.io.mx_multi_elem := false.B
+    // true = one tile per DIM x DIM acc block (non-MX addressing); false is the E4M3-single 4-tiles-per-group packing
+    loop_matmul.io.mx_multi_elem := true.B
     loop_matmul.io.mx_multi_elem_act := false.B
-    loop_matmul.io.weight_mx_format := 0.U
     loop_matmul.io.output_mx_format := 0.U
+    loop_matmul.io.out_byte_codes := false.B
 
     store_controller.io.loop_bound_j := 0.U
     store_controller.io.activation_mx_type := 0.U
     store_controller.io.mx_multi_elem := false.B
     store_controller.io.mx_multi_elem_act := false.B
+    store_controller.io.acc_row_pair := false.B
+    store_controller.io.shared_acc := false.B
     store_controller.io.output_mx_type := 0.U
 
     spad.module.io.counter_i := loop_matmul.io.counter_i
@@ -1323,13 +1245,8 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
 
   completion_io.completed := loop_completed
 
-  // has_loop_retire_counter (Radiance): loops_retired counts LOOP_WS that have fully retired, in issue order. The loop
-  // unit's completion pulse only says a loop's commands have all been unrolled; a loop retires once, in addition, every
-  // reservation-station entry outstanding at that pulse (plus the commands then still queued in unrolled_cmd) has
-  // freed, and the store path has drained: an acc-source store frees its entry at the acc read, before its rows land.
-  // Conservative (a loop also waits for older commands still in the station), so "loops_retired >= n" means loop n and
-  // everything issued before it is done. A kernel polls it over MMIO instead of fencing (BUSY drains all of gemmini)
-  // when it needs one loop's results, e.g. S stored by QK while the next matmuls stay queued behind it.
+  // has_loop_retire_counter: loops_retired counts fully retired LOOP_WS in order (all RS entries outstanding at its
+  // unroll-done pulse freed and stores drained), so a kernel can poll it over MMIO instead of fencing
   val retire_io = Option.when(has_loop_retire_counter)(IO(new Bundle {
     val loops_retired = Output(UInt(32.W))
   }))
@@ -1460,13 +1377,9 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
   if (outer.config.use_mx_scaling) {
     spad.module.io.loop_bounds := ex_controller.io.mx.get.loop_bounds
 
-    // Connect accumulator memory to mxrequantizer
-    // default
+    // acc memory -> requantizer; defaults
     spad.module.io.mx_req_io <> mx_requantizer.get.io.mxacc_req
-    // SPAD_REQUANT: while the sequencer is active the requantizer takes its beats (E4M3, linear scale filing).
-    // If the accumulator side is in BF16 pass-through mode its beats share the requantizer beat by beat (they skip
-    // quantization and the scale coalescer; each beat carries its mode and an owner tag that routes its output);
-    // otherwise the accumulator path is held off while SPAD_REQUANT runs.
+    // SPAD_REQUANT owns the requantizer while active; BF16 acc beats share it beat by beat, quantized ones wait
     sr.foreach { u =>
       val rq = mx_requantizer.get.io.mxacc_req
       val acc = spad.module.io.mx_req_io
@@ -1493,6 +1406,7 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
         rq.mx_data_out.ready := Mux(out_sr, u.io.rq_out.ready, acc.mx_data_out.ready)
         acc.mx_data_out.valid := rq.mx_data_out.valid && !out_sr
       } .elsewhen (u.io.active) {
+        mx_requantizer.get.io.out_fp6 := 0.U   // SPAD_REQUANT picks its own output format
         rq.mx_data_in.valid := u.io.rq_in.valid
         rq.mx_data_in.bits := DontCare
         rq.mx_data_in.bits.full_mx_data_in := u.io.rq_in.bits.asTypeOf(rq.mx_data_in.bits.full_mx_data_in)
@@ -1505,8 +1419,7 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
         rq.mx_data_out.ready := u.io.rq_out.ready
         acc.mx_data_out.valid := false.B
       }
-      // an FP4 SPAD_REQUANT is next: no new accumulator beats until it starts, so the ones in flight drain to their
-      // store first (FP4 never shares: its two-beat output packing would pair them with the SR's beats)
+      // an FP4 SPAD_REQUANT is next: hold new acc beats so in-flight ones drain first (FP4 never shares)
       when (sr_fp4_hold) {
         rq.mx_data_in.valid := false.B
         acc.mx_data_in.ready := false.B
@@ -1522,7 +1435,6 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
       mx_requantizer.get.io.linear_m := u.io.linear_m
       mx_requantizer.get.io.linear_base := u.io.linear_base
       mx_requantizer.get.io.linear_resident := u.io.linear_resident
-      mx_requantizer.get.io.linear_pairs := u.io.active && u.io.fp4
       sr_lut_active := u.io.active && u.io.lut
       sr_lut_g := u.io.lut_g
       u.io.flush_busy := mx_requantizer.get.io.scale_flush_busy || sfout_outstanding =/= 0.U
@@ -1640,26 +1552,22 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
   reservation_station.io.completed.bits := reservation_station_completed_arb.io.out.bits
   reservation_station_completed_arb.io.out.ready := true.B
 
-  // 4th RS queue: VPU_EXEC / SPAD_REQUANT issue to their unit; the RS runs them one at a time, in order, and
-  // retires the entry once the unit is idle again (VPU pipeline drained / SPAD_REQUANT writes + scale flush done).
+  // 4th RS queue: VPU_EXEC / SPAD_REQUANT, retired once the unit is idle
   val vec_issue = reservation_station.io.issue.vec
   val vec_is_sr = vec_issue.cmd.cmd.inst.funct === SPAD_REQUANT
   val vpu_n = outer.config.vpu_params.units
   val vpu_cmd_ready = VecInit(Seq.tabulate(vpu_n)(i => spad.module.io.vpu_cmd.map(_(i).ready).getOrElse(false.B)))
-  // SPAD_REQUANT may only take the requantizer once it is empty: a retired store can still have beats in flight, so
-  // wait until no accumulator-side beat has entered for (pipeline latency + 4) cycles and nothing waits at its output
+  // SPAD_REQUANT waits until the requantizer is empty (no acc beat entered for latency + 4 cycles, none at the output)
   sr_fp4_hold := reservation_station.io.vec_sr_fp4_waiting && !sr.map(_.io.active).getOrElse(false.B)
   val rq_quiet_fp4 = WireInit(true.B)
   val rq_quiet = mx_requantizer.map { r =>
     val lat = outer.config.requantizer.get.pipelineLatency + 4
     val quiet = RegInit(0.U(log2Ceil(lat + 1).W))
-    // cycles with no beat entering AND none at the output (an FP4 SR shares with none): a beat still inside the pipeline
-    // shows up at the output within the latency, so lat + 4 such cycles in a row mean it is empty
+    // lat + 4 cycles with no beat entering or waiting at the output means the pipeline is empty
     val quiet_all = RegInit(0.U(log2Ceil(lat + 1).W))
     when (r.io.mxacc_req.mx_data_in.fire || r.io.mxacc_req.mx_data_out.valid) { quiet_all := 0.U }
       .elsewhen (quiet_all =/= lat.U) { quiet_all := quiet_all + 1.U }
-    // BF16 beats share the requantizer with SPAD_REQUANT (they skip quantization and the scale coalescer): only
-    // quantized beats must have drained, and a waiting output is fine while the accumulator side is in BF16 mode
+    // BF16 beats share with SPAD_REQUANT: only quantized beats must drain
     val q_in = r.io.mxacc_req.mx_data_in.fire && r.io.mxacc_req.mx_mode =/= MxFloatFormat.BF16
     val acc_bf16 = spad.module.io.mx_req_io.mx_mode === MxFloatFormat.BF16 && !ex_controller.io.mx.get.lut_en_out
     when (q_in) { quiet := 0.U } .elsewhen (quiet =/= lat.U) { quiet := quiet + 1.U }
@@ -1672,15 +1580,14 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
   val sr_ready = sr.map(_.io.cmd.ready && sr_free).getOrElse(false.B)
   val sr_ready_fp4 = sr.map(_.io.cmd.ready && sr_free_fp4).getOrElse(false.B)
   val vec_sr_fp4 = vec_issue.cmd.cmd.rs2(32) || vec_issue.cmd.cmd.rs2(33)   // 4-bit output (FP4 or LUT)
-  // one command in flight per vector unit (the VPUs and SPAD_REQUANT run side by side); a VPU command goes to the
-  // first free VPU
+  // one command in flight per vector unit; a VPU command goes to the first free VPU
   val vpu_run = RegInit(VecInit(Seq.fill(vpu_n)(false.B)))
   val sr_run = RegInit(false.B)
   val vpu_free = VecInit(Seq.tabulate(vpu_n)(i => vpu_cmd_ready(i) && !vpu_run(i)))
   val vpu_pick = PriorityEncoderOH(vpu_free)
   reservation_station.io.vec_unit_ready := VecInit(vpu_free.asUInt.orR, sr_ready && !sr_run, sr_ready_fp4 && !sr_run)
   reservation_station.io.vec_pending_banks := spad.module.io.vpu_pending_banks
-  reservation_station.io.mx_packed_acc := (if (use_mx_scaling) !ex_controller.io.mx.get.mx_multi_elem else false.B)
+  reservation_station.io.mx_packed_acc := use_mx_scaling.B   // per entry: its own weight packing
   spad.module.io.vpu_cmd.foreach(_.zipWithIndex.foreach { case (c, i) =>
     c.valid := vec_issue.valid && !vec_is_sr && vpu_pick(i)
     c.bits := gemmini.vpu.VpuCmd.decode(vec_issue.cmd.cmd.rs1, vec_issue.cmd.cmd.rs2, c.bits.addrW)
@@ -1746,7 +1653,8 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     val is_clock_gate_en = risc_funct === CLKGATE_EN
     val is_mx_load_scales = risc_funct === MX_LOAD_SCALES
     val is_mx_load_lut = risc_funct === MX_LOAD_LUT
-    val is_mx_lut_disable = risc_funct === MX_LUT_DISABLE
+    val is_mx_lut_disable = outer.config.use_mx_scaling.B && risc_funct === MX_LUT_DISABLE
+    val is_mx_scale_fmt = outer.config.use_mx_scaling.B && risc_funct === MX_SCALE_FMT
 
     /*
     val is_load = (funct === LOAD_CMD) || (funct === CONFIG_CMD && config_cmd_type === CONFIG_LOAD)
@@ -1774,17 +1682,29 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
       unrolled_cmd.ready := true.B
     }
 
-    .elsewhen (is_mx_lut_disable) {
-      mx_lut_en := false.B
-      mx_lut_a_en := false.B
-      mx_lut_b_en := false.B
+    .elsewhen (is_mx_scale_fmt) {
+      // takes effect at once, not in program order with queued work: gemmini_fence() before it
       unrolled_cmd.ready := true.B
+      mx_scale_fmt.foreach { r => when (unrolled_cmd.valid) {
+        val rs1 = unrolled_cmd.bits.cmd.rs1
+        val rs2 = unrolled_cmd.bits.cmd.rs2
+        r.a_fmt := rs1(2, 0); r.w_fmt := rs1(5, 3); r.out_fmt := rs1(8, 6)
+        r.a_base := rs2(7, 0).asSInt; r.w_base := rs2(15, 8).asSInt; r.out_base := rs2(23, 16).asSInt
+      } }
+    }
+
+    .elsewhen (is_mx_lut_disable) {
+      unrolled_cmd.ready := true.B
+      when (unrolled_cmd.valid) {
+        mx_lut_en := false.B
+        mx_lut_a_en := false.B
+        mx_lut_b_en := false.B
+      }
     }
 
     .otherwise {
       if (outer.config.use_mx_scaling) {
-        // funct-27 MX_LOAD_SCALES kicks the DMA loader instead of the reservation station; io.busy holds
-        // via scale_loader_busy until the load finishes, so gemmini_fence orders it.
+        // MX_LOAD_SCALES goes to the DMA loader (not the RS); io.busy holds until it finishes, so fences order it
         when (is_mx_load_scales) {
           scale_loader_start.get.valid     := unrolled_cmd.valid
           // rs1[39:0] addr, rs1[63:40] DRAM row pitch; rs2[31:0] bytes/row, [32] sel, [45:33] dest, [53:46] rows,
@@ -1796,6 +1716,9 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
           scale_loader_start.get.bits.dest  := unrolled_cmd.bits.cmd.rs2(45, 33)
           scale_loader_start.get.bits.rows  := unrolled_cmd.bits.cmd.rs2(53, 46)
           scale_loader_start.get.bits.gated := unrolled_cmd.bits.cmd.rs2(54).asBool
+          scale_loader_start.get.bits.lay_v := true.B
+          scale_loader_start.get.bits.lay_q := MxCmdMode.quad(Mux(unrolled_cmd.bits.cmd.rs2(32), unrolled_cmd.bits.mxMode.wgt,
+            unrolled_cmd.bits.mxMode.act))
           unrolled_cmd.ready := scale_loader_start.get.ready
         } .elsewhen (is_mx_load_lut) {
           if (!has_quant_lut) {
@@ -1812,7 +1735,7 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
             lut_loader_start.get.bits.half      := unrolled_cmd.bits.cmd.rs2(41)
             lut_loader_start.get.bits.gated     := unrolled_cmd.bits.cmd.rs2(42).asBool
             unrolled_cmd.ready := lut_loader_start.get.ready
-            when (unrolled_cmd.valid && lut_loader_start.get.ready) {
+            when (unrolled_cmd.valid && unrolled_cmd.ready) {
               mx_lut_en := true.B
               val lsel = unrolled_cmd.bits.cmd.rs2(33, 32)   // 1=act, 0=weight, 2=output
               when (lsel === 1.U) { mx_lut_a_en := true.B }

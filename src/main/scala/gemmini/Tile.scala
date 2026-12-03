@@ -13,18 +13,20 @@ import Util._
   * @param rows Number of PEs on each row
   * @param columns Number of PEs on each column
   */
-class Tile[T <: Data](inputType: T, weightType: T, outputType: T, accType: T, df: Dataflow.Value, tree_reduction: Boolean, max_simultaneous_matmuls: Int, val rows: Int, val columns: Int, meshFpProductPrecision: T, meshFpAccPrecision: T)(implicit ev: Arithmetic[T]) extends Module {
+class Tile[T <: Data](inputType: T, weightType: T, outputType: T, accType: T, df: Dataflow.Value, tree_reduction: Boolean, max_simultaneous_matmuls: Int, val rows: Int, val columns: Int, meshFpProductPrecision: T, meshFpAccPrecision: T, wide_prop: Boolean = false)(implicit ev: Arithmetic[T]) extends Module {
+  // non-MX: the in_d/out_c chain carries OS results and D preloads at outputType width
+  private val propType = if (wide_prop) outputType else weightType
   val io = IO(new Bundle {
     val in_a        = Input(Vec(rows, inputType))
     val in_b        = Input(Vec(columns, outputType)) // This is the output of the tile next to it
-    val in_d        = Input(Vec(columns, weightType))
+    val in_d        = Input(Vec(columns, propType))
 
     val in_control  = Input(Vec(columns, new PEControl(accType)))
     val in_id       = Input(Vec(columns, UInt(log2Up(max_simultaneous_matmuls).W)))
     val in_last  = Input(Vec(columns, Bool()))
 
     val out_a       = Output(Vec(rows, inputType))
-    val out_c       = Output(Vec(columns, weightType))
+    val out_c       = Output(Vec(columns, propType))
     val out_b       = Output(Vec(columns, outputType))
 
     val out_control = Output(Vec(columns, new PEControl(accType)))
@@ -33,33 +35,14 @@ class Tile[T <: Data](inputType: T, weightType: T, outputType: T, accType: T, df
 
     val in_valid = Input(Vec(columns, Bool()))
     val out_valid = Output(Vec(columns, Bool()))
-    
-    val activation_mx_format = Input(UInt(2.W))
-    val weight_mx_format = Input(UInt(2.W))
-    val mx_fp8_altfmt = Input(Bool())
-    val weight_mx_altfmt = Input(Bool())
-    val act_lut_en = Input(Bool())     // per-operand runtime LUT-usage: activation
-    val weight_lut_en = Input(Bool())  // per-operand runtime LUT-usage: weight
 
     val bad_dataflow = Output(Bool())
   })
 
   import ev._
 
-  val tile = Seq.fill(rows, columns)(Module(new PE(inputType, weightType, outputType, accType, df, max_simultaneous_matmuls, meshFpProductPrecision, meshFpAccPrecision)))
+  val tile = Seq.fill(rows, columns)(Module(new PE(inputType, weightType, outputType, accType, df, max_simultaneous_matmuls, meshFpProductPrecision, meshFpAccPrecision, wide_prop)))
   val tileT = tile.transpose
-
-  for (r <- 0 until rows) {
-    for (c <- 0 until columns) {
-      val pe = tile(r)(c)
-      pe.io.activation_mx_format := io.activation_mx_format
-      pe.io.weight_mx_format := io.weight_mx_format
-      pe.io.mx_fp8_altfmt := io.mx_fp8_altfmt
-      pe.io.weight_mx_altfmt := io.weight_mx_altfmt
-      pe.io.act_lut_en := io.act_lut_en
-      pe.io.weight_lut_en := io.weight_lut_en
-    }
-  }
 
   // TODO: abstract hori/vert broadcast, all these connections look the same
   // Broadcast 'a' horizontally across the Tile
