@@ -99,7 +99,10 @@ class FrontendTLB(nClients: Int, entries: Int, maxSize: Int, use_tlb_register_fi
     val counter = new CounterEventIO()
   })
 
-  val tlbs = Seq.fill(num_tlbs)(Module(new DecoupledTLB(entries, maxSize, use_firesim_simulation_counters)))
+  // The DMA translates with size 0 (DMA.scala, tlb_req.size := 0.U) and the client port is coreDataBytes wide, so the
+  // TLB's max size only feeds rocket's TLBPageLookup check that every reachable region supports Gets of 1..maxSize. With
+  // a 64 B DMA (dma_maxbytes = 64) that failed on 32 B register devices (Radiance's resetAggregator).
+  val tlbs = Seq.fill(num_tlbs)(Module(new DecoupledTLB(entries, maxSize min coreDataBytes, use_firesim_simulation_counters)))
 
   io.ptw <> VecInit(tlbs.map(_.io.ptw))
   io.exp <> VecInit(tlbs.map(_.io.exp))

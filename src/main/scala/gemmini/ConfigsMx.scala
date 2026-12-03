@@ -148,7 +148,8 @@ object GemminiMxFPConfigs {
   val dim8MxFPConfig = mesh(standaloneMxFPConfig, 8)
 
   // Radiance presets
-  val e4m3SingleNoLutMxFPConfig = sym(standaloneMxFPConfig, e4m3s, MxConfig.e4m3SingleOnly).copy(lut = None)
+  val e4m3SingleNoLutMxFPConfig = sym(standaloneMxFPConfig, e4m3s, MxConfig.e4m3SingleOnly)
+    .copy(lut = None, max_in_flight_mem_reqs = 64)  // Radiance's Gemmini
   val fp4OnlyMxFPConfig = sym(standaloneMxFPConfig, fp4, MxConfig.fp4Only)
 
   // Default set: FP4 + E3M2 + E4M3 with VPU, and one change each

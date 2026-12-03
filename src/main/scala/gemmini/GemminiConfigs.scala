@@ -132,8 +132,27 @@ case class GemminiArrayConfig[T <: Data : Arithmetic, U <: Data, V <: Data](
                                                                              use_mx_scaling: Boolean = false,
                                                                              mx_flex_scales: Boolean = false,   // runtime eXmY block-scale formats (MX_SCALE_FMT)
                                                                              testConfig: Boolean = false,
-                                                                             headerFileName: String = "gemmini_params.h"
+                                                                             headerFileName: String = "gemmini_params.h",
+                                                                             // Two DMA read lanes (two BeatMergers, two mvin write paths) and a two-row (2 x spad row)
+                                                                             // write port per scratchpad bank: two responses drain at once, and rows 2k / 2k+1 written
+                                                                             // in the same cycle merge into one Put. Shared TL scratchpad (use_tl_ext_mem) only.
+                                                                             dma_dual_lane: Boolean = false,
+                                                                             // Load DMA response buffer: a queue in front of the beat mergers that holds every read
+                                                                             // beat the DMA can have outstanding (max_in_flight_mem_reqs x beats per request), so the
+                                                                             // DMA never backpressures TileLink D. Without it a slow scratchpad drain stalls the shared
+                                                                             // L2-slice response queues and starves the other clusters' DMAs behind it.
+                                                                             dma_resp_buffer: Boolean = false,
+                                                                             // Load DMA line gather (LineGather): 64 B read responses for DRAM rows 4m .. 4m+3 of an mvin
+                                                                             // are collected and written as whole 64 B shared-memory lines (4 scratchpad rows, one per
+                                                                             // response, for each of the response's 4 column blocks), 4 rows per cycle instead of 1. Other
+                                                                             // responses (incl. pixel-repeated ones) take the normal BeatMerger path. Shared TL
+                                                                             // scratchpad, no mvin scaling; replaces dma_dual_lane.
+                                                                             dma_line_gather: Boolean = false,
+                                                                             dma_line_gather_slots: Int = 32,
+                                                                             dma_line_gather_timeout: Int = 256
                                                        ) {
+  // scratchpad rows per shared-memory write (Put): 4 with the line gather, 2 with the dual-lane DMA, else 1
+  def spad_write_rows: Int = if (dma_line_gather) 4 else if (dma_dual_lane) 2 else 1
   // Deprojected operand-row width: sized to the wider of the two operands so an asymmetric build whose
   // activation (inputType) is wider than its weight still fits (symmetric/weight-wide builds unchanged).
   val sp_width = meshColumns * tileColumns * (weightType.getWidth max inputType.getWidth)
@@ -338,6 +357,8 @@ case class GemminiArrayConfig[T <: Data : Arithmetic, U <: Data, V <: Data](
   require(use_mx_scaling || (inputStorageType.getWidth == inputType.getWidth && weightStorageType.getWidth == weightType.getWidth &&
     accStorageType.getWidth == accType.getWidth), "storage types must equal the base types without MX")
   require(acc_bank_entries % (meshRows * tileRows) == 0, "the number of rows in an accumulator bank must be a multiple of the dimensions of the systolic array")
+  require(!dma_line_gather || (!dma_dual_lane && use_tl_ext_mem && mvin_scale_args.isEmpty),
+    "dma_line_gather: shared TL scratchpad, no dual lane, no mvin scaling")
   require(!mvin_scale_shared || (mvin_scale_shared && mvin_scale_args.isDefined && mvin_scale_acc_args.isEmpty && inputStorageType.getWidth == accType.getWidth)) // TODO is there a better way to check whether inputType and accType are the same?
   require((mvin_scale_args.isEmpty || mvin_scale_acc_args.isEmpty) || (mvin_scale_t.getWidth == mvin_scale_acc_t.getWidth), "currently, the mvin scale types for both the srams and the accumulator must have the same width") // TODO remove this requirement
 

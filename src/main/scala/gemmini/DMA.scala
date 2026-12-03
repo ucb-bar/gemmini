@@ -62,6 +62,11 @@ class StreamReader[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T
     val io = IO(new Bundle {
       val req = Flipped(Decoupled(new StreamReadRequest(spad_rows, acc_rows, config.mvin_scale_t_bits)))
       val resp = Decoupled(new StreamReadResponse(spadWidth, accWidth, spad_rows, acc_rows, aligned_to, config.mvin_scale_t_bits))
+      // dma_dual_lane: the second lane's rows (scratchpad only; accumulator mvins stay on lane 0)
+      val resp2 = Option.when(config.dma_dual_lane)(Decoupled(new StreamReadResponse(spadWidth, accWidth, spad_rows, acc_rows, aligned_to, config.mvin_scale_t_bits)))
+      // dma_line_gather: whole-line writes (4 scratchpad rows, 64 B) from the LineGather
+      val line = Option.when(config.dma_line_gather)(Decoupled(new LineGatherWrite(log2Up(spad_rows max acc_rows), 4 * spadWidth,
+        log2Up((nXacts / meshRows) + 1))))
       val tlb = new FrontendTLBIO
       val busy = Output(Bool())
       val flush = Input(Bool())
@@ -77,35 +82,104 @@ class StreamReader[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T
 
     core.module.io.req <> io.req
     io.tlb <> core.module.io.tlb
-    io.busy := xactTracker.io.busy
+    io.busy := xactTracker.io.busy // || the LineGather's slots, below
     core.module.io.flush := io.flush
 
     xactTracker.io.alloc <> core.module.io.reserve
-    xactTracker.io.peek.xactid := RegEnableThru(core.module.io.beatData.bits.xactid, beatPacker.io.req.fire)
-    xactTracker.io.peek.pop := beatPacker.io.in.fire && core.module.io.beatData.bits.last
 
-    core.module.io.beatData.ready := beatPacker.io.in.ready
-    beatPacker.io.req.valid := core.module.io.beatData.valid
-    beatPacker.io.req.bits := xactTracker.io.peek.entry
-    beatPacker.io.req.bits.lg_len_req := core.module.io.beatData.bits.lg_len_req
-    beatPacker.io.in.valid := core.module.io.beatData.valid
-    beatPacker.io.in.bits := core.module.io.beatData.bits.data
+    val beat = core.module.io.beatData
+    // the entry that goes with the response the BeatMerger takes (the LineGather's fallback entry with the line gather)
+    val bpEntry = Wire(chiselTypeOf(xactTracker.io.peek.entry))
+    bpEntry := xactTracker.io.peek.entry
+    if (!config.dma_dual_lane && !config.dma_line_gather) {
+      xactTracker.io.peek.xactid := RegEnableThru(beat.bits.xactid, beatPacker.io.req.fire)
+      xactTracker.io.peek.pop := beatPacker.io.in.fire && beat.bits.last
 
-    beatPacker.io.out.ready := io.resp.ready
-    io.resp.valid := beatPacker.io.out.valid
-    io.resp.bits.data := beatPacker.io.out.bits.data
-    io.resp.bits.addr := beatPacker.io.out.bits.addr
-    io.resp.bits.mask := beatPacker.io.out.bits.mask
-    io.resp.bits.is_acc := beatPacker.io.out.bits.is_acc
-    io.resp.bits.accumulate := beatPacker.io.out.bits.accumulate
-    io.resp.bits.has_acc_bitwidth := beatPacker.io.out.bits.has_acc_bitwidth
-    io.resp.bits.scale := RegEnable(xactTracker.io.peek.entry.scale, beatPacker.io.req.fire)
-    io.resp.bits.repeats := RegEnable(xactTracker.io.peek.entry.repeats, beatPacker.io.req.fire)
-    io.resp.bits.pixel_repeats := RegEnable(xactTracker.io.peek.entry.pixel_repeats, beatPacker.io.req.fire)
-    io.resp.bits.len := RegEnable(xactTracker.io.peek.entry.len, beatPacker.io.req.fire)
-    io.resp.bits.cmd_id := RegEnable(xactTracker.io.peek.entry.cmd_id, beatPacker.io.req.fire)
-    io.resp.bits.bytes_read := RegEnable(xactTracker.io.peek.entry.bytes_to_read, beatPacker.io.req.fire)
-    io.resp.bits.last := beatPacker.io.out.bits.last
+      beat.ready := beatPacker.io.in.ready
+      beatPacker.io.req.valid := beat.valid
+      beatPacker.io.req.bits := xactTracker.io.peek.entry
+      beatPacker.io.req.bits.lg_len_req := beat.bits.lg_len_req
+      beatPacker.io.in.valid := beat.valid
+      beatPacker.io.in.bits := beat.bits.data
+    }
+
+    def drive(resp: DecoupledIO[StreamReadResponse[_]], bp: BeatMerger[_]): Unit = {
+      bp.io.out.ready := resp.ready
+      resp.valid := bp.io.out.valid
+      resp.bits.data := bp.io.out.bits.data
+      resp.bits.addr := bp.io.out.bits.addr
+      resp.bits.mask := bp.io.out.bits.mask
+      resp.bits.is_acc := bp.io.out.bits.is_acc
+      resp.bits.accumulate := bp.io.out.bits.accumulate
+      resp.bits.has_acc_bitwidth := bp.io.out.bits.has_acc_bitwidth
+      resp.bits.scale := RegEnable(bpEntry.scale, bp.io.req.fire)
+      resp.bits.repeats := RegEnable(bpEntry.repeats, bp.io.req.fire)
+      resp.bits.pixel_repeats := RegEnable(bpEntry.pixel_repeats, bp.io.req.fire)
+      resp.bits.len := RegEnable(bpEntry.len, bp.io.req.fire)
+      resp.bits.cmd_id := RegEnable(bpEntry.cmd_id, bp.io.req.fire)
+      resp.bits.bytes_read := RegEnable(bpEntry.bytes_to_read, bp.io.req.fire)
+      resp.bits.last := bp.io.out.bits.last
+    }
+    // dma_line_gather: every response goes through the LineGather (entry looked up combinationally from the beat's
+    // source, tracker entry freed when the response is taken); what it does not gather comes out of its fallback port
+    // into the BeatMerger. Every response is one beat, so the BeatMerger takes its request and data together.
+    val lineGather = Option.when(config.dma_line_gather) {
+      require(!config.dma_dual_lane, "dma_line_gather replaces dma_dual_lane")
+      require(beatBits / 8 >= maxBytes && beatBits == 4 * spadWidth, "dma_line_gather: one 4-row beat per read response")
+      val g = Module(new LineGather[Nothing](chiselTypeOf(xactTracker.io.peek.entry), beatBits, spadWidth,
+        config.dma_line_gather_slots, config.dma_line_gather_timeout))
+      xactTracker.io.peek.xactid := beat.bits.xactid
+      xactTracker.io.peek.pop := beat.fire && beat.bits.last
+      g.io.in.valid := beat.valid
+      g.io.in.bits.entry := xactTracker.io.peek.entry
+      g.io.in.bits.entry.lg_len_req := beat.bits.lg_len_req
+      g.io.in.bits.data := beat.bits.data
+      beat.ready := g.io.in.ready
+
+      bpEntry := g.io.fb.bits.entry
+      beatPacker.io.req.valid := g.io.fb.valid
+      beatPacker.io.req.bits := g.io.fb.bits.entry
+      beatPacker.io.in.valid := g.io.fb.valid
+      beatPacker.io.in.bits := g.io.fb.bits.data
+      g.io.fb.ready := beatPacker.io.req.ready
+
+      io.line.get <> g.io.out
+      io.busy := xactTracker.io.busy || g.io.busy
+      g
+    }
+
+    drive(io.resp, beatPacker)
+
+    // Dual lane: a second BeatMerger takes a response whenever the first is still draining one, so two responses turn
+    // into scratchpad rows at once (each BeatMerger writes one row per cycle). Every response is one beat (a beat is at
+    // least a whole request), so a BeatMerger takes its request and its data in the same cycle, and the tracker entry
+    // is looked up combinationally from the beat's source.
+    val beatPacker2 = Option.when(config.dma_dual_lane) {
+      require(beatBits / 8 >= maxBytes, "dma_dual_lane: every read response must be one beat")
+      val bp2 = Module(new BeatMerger(beatBits, maxBytes, spadWidth, accWidth, spad_rows, acc_rows, maxBytes, aligned_to, meshRows, config.mvin_scale_t_bits, nCmds))
+      xactTracker.io.peek.xactid := beat.bits.xactid
+      val entry = xactTracker.io.peek.entry
+      // Steer by the response's first scratchpad row parity: even rows on lane 0, odd rows on lane 1. A response for
+      // DRAM row k writes rows base + k + j * block_stride; DRAM row k + 1's response writes their pair partners, so
+      // with parity steering the two lanes hold the two rows of a pair and the bank's dual write (Scratchpad
+      // ScratchpadBank write2, `pair`) merges them into one two-row write: 2 rows / cycle per bank instead of ~1.1
+      // when lane 1 only took a response while lane 0 was busy (its rows then rarely paired with lane 0's).
+      // Accumulator responses stay on lane 0.
+      val odd = entry.addr(0) && !entry.is_acc
+      val to0 = beatPacker.io.req.ready && !odd
+      val to1 = bp2.io.req.ready && odd
+      for ((bp, sel) <- Seq((beatPacker, to0), (bp2, to1))) {
+        bp.io.req.valid := beat.valid && sel
+        bp.io.req.bits := entry
+        bp.io.req.bits.lg_len_req := beat.bits.lg_len_req
+        bp.io.in.valid := beat.valid && sel
+        bp.io.in.bits := beat.bits.data
+      }
+      beat.ready := (to0 && beatPacker.io.in.ready) || (to1 && bp2.io.in.ready)
+      xactTracker.io.peek.pop := beat.fire && beat.bits.last
+      drive(io.resp2.get, bp2)
+      bp2
+    }
 
     io.counter := DontCare
     io.counter.collect(core.module.io.counter)
@@ -290,12 +364,21 @@ class StreamReaderCore[T <: Data, U <: Data, V <: Data](config: GemminiArrayConf
     }
 
     // Forward TileLink read responses to the reservation buffer
-    tl.d.ready := io.beatData.ready
-    io.beatData.valid := tl.d.valid
-    io.beatData.bits.xactid := tl.d.bits.source
-    io.beatData.bits.data := tl.d.bits.data
-    io.beatData.bits.lg_len_req := tl.d.bits.size
-    io.beatData.bits.last := edge.last(tl.d)
+    val d_beat = Wire(Decoupled(new StreamReadBeat(nXacts, beatBits, maxBytes)))
+    tl.d.ready := d_beat.ready
+    d_beat.valid := tl.d.valid
+    d_beat.bits.xactid := tl.d.bits.source
+    d_beat.bits.data := tl.d.bits.data
+    d_beat.bits.lg_len_req := tl.d.bits.size
+    d_beat.bits.last := edge.last(tl.d)
+    if (config.dma_resp_buffer) {
+      // dma_resp_buffer: room for every beat of every outstanding read (at most nXacts requests in flight, source ids
+      // 0 until nXacts), so tl.d.ready only drops if the buffer is full, which cannot happen
+      val beatsPerXact = (maxBytes * 8 / beatBits) max 1
+      io.beatData <> Queue(d_beat, nXacts * beatsPerXact, useSyncReadMem = true)
+    } else {
+      io.beatData <> d_beat
+    }
     // TODO the size data is already returned from TileLink, so there's no need for us to store it in the XactTracker ourselves
 
     // Accepting requests to kick-start the state machine
@@ -639,6 +722,16 @@ class StreamWriter[T <: Data: Arithmetic](nXacts: Int, beatBits: Int, maxBytes: 
 
     io.counter.connectExternalCounter(CounterExternal.WDMA_BYTES_SENT, total_bytes_sent)
     io.counter.connectExternalCounter(CounterExternal.WDMA_TOTAL_LATENCY, total_latency)
+
+    // Write requests in flight, as the read DMA's (XactTracker)
+    val inflight = PopCount(xactBusy)
+    val inflight_max = RegInit(0.U(log2Up(nXacts + 1).W))
+    inflight_max := Mux(inflight > inflight_max, inflight, inflight_max)
+    PerfCounter(inflight, "wdma_inflight_sum", "write DMA requests in flight, summed over cycles")
+    PerfCounter(inflight =/= 0.U, "wdma_inflight_busy_cycles", "cycles with any write DMA request in flight")
+    PerfCounter(inflight >= (nXacts / 2).U, "wdma_inflight_half_cycles", "cycles with at least half the write DMA limit in flight")
+    PerfCounter(xactBusy.andR, "wdma_inflight_full_cycles", "cycles with the write DMA limit in flight (no new request can issue)")
+    PerfCounter.identity(inflight_max, "wdma_inflight_max", "most write DMA requests in flight at once so far")
 
     if (use_firesim_simulation_counters) {
       PerfCounter(state =/= s_idle, "wdma_active_cycles", "cycles during which write read dma is active")
