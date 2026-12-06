@@ -58,6 +58,7 @@ object GemminiMxFPConfigs {
 
   val defaultMxFPConfig = GemminiArrayConfig[MxFloat, Float, Float](
     opcodes = OpcodeSet.custom3,
+    headerFileName = "",
     tileRows = 1,
     tileColumns = 1,
     meshRows = 16,
@@ -153,19 +154,16 @@ object GemminiMxFPConfigs {
 
   // Default set: FP4 + E3M2 + E4M3 with VPU, and one change each
   val mxDefault = vpu(standaloneMxFPConfig)
-  val mxNoVpu = standaloneMxFPConfig.copy(headerFileName = "gemmini_params_novpu.h")
+  val mxNoVpu = standaloneMxFPConfig
   val mxNoFp6 = sym(mxDefault, e3m2, MxConfig.mxGemmini.copy(actFormats = Set(MxFormat.FP4, MxFormat.FP8_E4M3),
     weiFormats = Set(MxFormat.FP4, MxFormat.FP8_E4M3), modesOverride = Some(List(mode0, mode8))))
-    .copy(headerFileName = "gemmini_params_nofp6.h")
   val mxNoFp8 = sym(mxDefault, e3m2, MxConfig.mxGemmini.copy(actFormats = Set(MxFormat.FP4, MxFormat.FP6_E3M2),
     weiFormats = Set(MxFormat.FP4, MxFormat.FP6_E3M2), modesOverride = Some(List(mode0, mode4))))
-    .copy(headerFileName = "gemmini_params_nofp8.h")
 
   // Single format
-  val mxFp4Only = vpu(fp4OnlyMxFPConfig).copy(headerFileName = "gemmini_params_fp4_vpu.h")
-  val mxE3M2Only = vpu(sym(standaloneMxFPConfig, e3m2, MxConfig.e3m2Only)).copy(headerFileName = "gemmini_params_e3m2_vpu.h")
-  val mxE4M3Only = vpu(sym(standaloneMxFPConfig, e4m3, MxConfig.e4m3Only)).copy(lut = lut8(LutFP8E4M3),
-    headerFileName = "gemmini_params_e4m3_vpu.h")
+  val mxFp4Only = vpu(fp4OnlyMxFPConfig)
+  val mxE3M2Only = vpu(sym(standaloneMxFPConfig, e3m2, MxConfig.e3m2Only))
+  val mxE4M3Only = vpu(sym(standaloneMxFPConfig, e4m3, MxConfig.e4m3Only)).copy(lut = lut8(LutFP8E4M3))
 
   // All formats: sym only (modes 0/4/8/9) or every sym + asym pair (all 12 modes)
   val mxAll = vpu(all(standaloneMxFPConfig))
@@ -190,36 +188,103 @@ object GemminiMxFPConfigs {
     modesOverride = Some(List(mode0, mode2, mode6, mode8)),
     inActBusWidth = 8, inWeiBusWidth = 8, expAdderWidths = Seq(4, 4, 4, 4))
   // default without LUT: FP4 + E4M3 single + E3M2 at the E4M3 rate
-  val mxNoLut = vpu(sym(standaloneMxFPConfig, e4m3s, e4m3sFp4NoLutMx)).copy(lut = None,
-    headerFileName = "gemmini_params_nolut.h")
-  private def lutBf16(c: MxCfg, act: Lane, wei: Lane, cfg: MxConfig, lut: Option[GemminiLUTConfig], hdr: String): MxCfg =
-    bf16Arith(vpu(lanes(c, act, wei, Some(cfg)))).copy(lut = lut, acc_banks = 2, max_in_flight_mem_reqs = 128,
-      headerFileName = hdr)
+  val mxNoLut = vpu(sym(standaloneMxFPConfig, e4m3s, e4m3sFp4NoLutMx)).copy(lut = None)
+  private def lutBf16(c: MxCfg, act: Lane, wei: Lane, cfg: MxConfig, lut: Option[GemminiLUTConfig]): MxCfg =
+    bf16Arith(vpu(lanes(c, act, wei, Some(cfg)))).copy(lut = lut, acc_banks = 2, max_in_flight_mem_reqs = 128)
   val e4m3LutBf16Dim32IF128MxFPConfig =
-    lutBf16(dim32MxFPConfig, e4m3s, e4m3, e4m3sE4M3Mx, lutE4M3W, "gemmini_params_e4m3_lut_bf16_dim32.h")
+    lutBf16(dim32MxFPConfig, e4m3s, e4m3, e4m3sE4M3Mx, lutE4M3W)
   val e4m3Fp4E3M2LutBf16Dim32IF128MxFPConfig =
-    lutBf16(dim32MxFPConfig, e4m3, e4m3, e4m3Fp4E3M2Mx, lutE4M3W, "gemmini_params_e4m3_fp4_e3m2_lut_bf16_dim32.h")
+    lutBf16(dim32MxFPConfig, e4m3, e4m3, e4m3Fp4E3M2Mx, lutE4M3W)
   val e4m3Fp4E3M2NoLutBf16Dim32IF128MxFPConfig =
-    lutBf16(dim32MxFPConfig, e4m3s, e4m3s, e4m3sFp4NoLutMx, None, "gemmini_params_e4m3_fp4_e3m2_nolut_bf16_dim32.h")
+    lutBf16(dim32MxFPConfig, e4m3s, e4m3s, e4m3sFp4NoLutMx, None)
 
   // Synthesis / power / FireSim: the FP4 + E4M3 + E3M2 LUT build at 16x16 and 32x32, and 16x16 with runtime eXmY scales
   private def pwrBase(dim: Int): MxCfg = lutBf16(if (dim == 32) dim32MxFPConfig else standaloneMxFPConfig,
-    e4m3, e4m3, e4m3Fp4E3M2Mx, lutE4M3W, s"gemmini_params_pwr_base_dim$dim.h")
+    e4m3, e4m3, e4m3Fp4E3M2Mx, lutE4M3W)
   val pwrBaseDim16MxFPConfig = pwrBase(16)
   val pwrBaseDim32MxFPConfig = pwrBase(32)
-  val pwrFlexDim16MxFPConfig = pwrBase(16).copy(mx_flex_scales = true,
-    headerFileName = "gemmini_params_pwr_defer_flex_dim16.h")
+  val pwrFlexDim16MxFPConfig = pwrBase(16).copy(mx_flex_scales = true)
 
   // Dual-Gemmini tile (16x16 on custom3 + 8x8 on custom2): FP4 sym (mode0), E4M3 single x FP4 (mode6), E4M3 single sym (mode8)
   val a8w4Mx = MxConfig(fp4E4M3, fp4E4M3, productFormat = MxFormat.Custom(4, 4),
     modesOverride = Some(List(mode0, mode6, mode8)),
     inActBusWidth = 8, inWeiBusWidth = 8, expAdderWidths = Seq(4, 4, 4, 4))
-  private def dual(c: MxCfg, op: OpcodeSet, hdr: String): MxCfg =
-    vpu(sym(c, e4m3s, a8w4Mx).copy(lut = None, opcodes = op, headerFileName = hdr, acc_banks = 2,
+  private def dual(c: MxCfg, op: OpcodeSet): MxCfg =
+    vpu(sym(c, e4m3s, a8w4Mx).copy(lut = None, opcodes = op, acc_banks = 2,
       cmd_queue_entries = 256, reservation_station_entries_st = 64))  // deep cmd FIFO: one Gemmini never blocks the other
-  val a8w4Dim16MxFPConfig = dual(standaloneMxFPConfig, OpcodeSet.custom3, "gemmini_params_a8w4_dim16.h")
-  val a8w4Dim8MxFPConfig = dual(dim8MxFPConfig, OpcodeSet.custom2, "gemmini_params_a8w4_dim8.h")
+  val a8w4Dim16MxFPConfig = dual(standaloneMxFPConfig, OpcodeSet.custom3)
+  val a8w4Dim8MxFPConfig = dual(dim8MxFPConfig, OpcodeSet.custom2)
+
+  // Hardware parameters from a libgemmini-format YAML (mxconfigs/*.yaml)
+  case class YamlParams(path: String, dim: Int = 16, bf16: Boolean = false,
+                        formats: Set[String] = Set.empty, dual: Set[String] = Set.empty, features: Set[String] = Set.empty,
+                        precision: Map[Int, ((Int, Int), (Int, Int))] = Map.empty, perf: Map[String, Double] = Map.empty) {
+    def fail(m: String): Nothing = throw new IllegalArgumentException(s"gemmini: $path: $m")
+    def busBits: Int = perf.get("mem.bus_bytes").map(_.toInt * 8).getOrElse(512)
+  }
+
+  def readYaml(path: String): YamlParams = {
+    val src = scala.io.Source.fromFile(path)
+    val lines = try src.getLines().toList finally src.close()
+    def list(v: String) = v.stripPrefix("[").stripSuffix("]").split(",").map(_.trim).filter(_.nonEmpty).toSet
+    def exmy(v: String) = { val m = "e(\\d+)m(\\d+)".r.findFirstMatchIn(v).get; (m.group(1).toInt, m.group(2).toInt) }
+    var y = YamlParams(path)
+    var sec = ""
+    for (raw <- lines; s = raw.takeWhile(_ != '#').trim if s.nonEmpty) {
+      val (k, v) = s.span(_ != ':') match { case (a, b) => (a.trim, b.drop(1).trim) }
+      if (!raw.head.isWhitespace) {
+        sec = k
+        k match {
+          case "dim" => y = y.copy(dim = v.toInt)
+          case "type" => y = y.copy(bf16 = v == "bf16")
+          case "formats" => y = y.copy(formats = list(v))
+          case "dual_throughput" => y = y.copy(dual = list(v))
+          case "features" => y = y.copy(features = list(v))
+          case "mesh_precision" | "perf" =>
+          case _ => y.fail(s"key '$k' has no Chisel mapping (dim type formats dual_throughput features mesh_precision perf)")
+        }
+      } else if (sec == "mesh_precision") {
+        val f = s.stripPrefix("-").trim.stripPrefix("{").stripSuffix("}").split(",")
+          .map(_.split(":").map(_.trim)).map(a => a(0) -> a(1)).toMap
+        val r = f("rows").split("-").map(_.toInt)
+        y = y.copy(precision = y.precision ++ (r.head to r.last).map(_ -> (exmy(f("prod")), exmy(f("acc")))))
+      } else if (sec == "perf") y = y.copy(perf = y.perf + (k -> v.toDouble))
+    }
+    y
+  }
+
+  private val allFormats = Set("fp4", "e3m2", "e2m3", "e4m3", "e5m2")
+  // MX array from the YAML; format sets map onto the presets above, other combinations stop with an error
+  def fromYaml(y: YamlParams): MxCfg = {
+    if (y.bf16) y.fail("type: bf16 builds GemminiFPConfigs.bf16Dim, not an MX config")
+    if (y.formats != allFormats || y.dual != allFormats - "fp4" || !y.features("lut"))
+      y.fail("only formats: all five, dual_throughput: all but fp4, with lut, have a Chisel preset")
+    val base = if (y.dim == standaloneMxFPConfig.meshRows) standaloneMxFPConfig else mesh(standaloneMxFPConfig, y.dim)
+    val fmt = if (y.features("asym")) allAsym(base) else all(base)
+    var c = if (y.features("vpu")) vpu(fmt) else fmt
+    if (y.precision.nonEmpty) {
+      if ((0 until y.dim).exists(r => !y.precision.contains(r))) y.fail(s"mesh_precision must cover rows 0-${y.dim - 1}")
+      def mf(em: (Int, Int)) = MxFloat(em._1, em._2 + 1, 4, true, false)
+      c = c.copy(meshProdPrecisionList = (0 until y.dim).map(r => mf(y.precision(r)._1)),
+        meshAccPrecisionList = (0 until y.dim).map(r => mf(y.precision(r)._2)))
+    }
+    y.perf.get("acc.banks").foreach(b => c = c.copy(acc_banks = b.toInt))
+    y.perf.get("dma.max_in_flight").foreach(n => c = c.copy(max_in_flight_mem_reqs = n.toInt))
+    c
+  }
 }
+
+// Gemmini from a libgemmini-format YAML: type: bf16 builds the BF16 baseline, type: mx the MX array
+class WithYamlGemmini(path: String) extends Config((site, here, up) => {
+  case BuildRoCC => Seq((p: Parameters) => {
+    implicit val q = p; implicit val v = implicitly[ValName]
+    val y = GemminiMxFPConfigs.readYaml(path)
+    if (y.bf16) {
+      import Arithmetic.FloatArithmetic._
+      LazyModule(new Gemmini(GemminiFPConfigs.bf16Dim(y.dim)))
+    } else LazyModule(new Gemmini(GemminiMxFPConfigs.fromYaml(y)))
+  })
+})
 
 class WithMxFPGemmini(cfg: GemminiMxFPConfigs.MxCfg) extends Config((site, here, up) => {
   case BuildRoCC => Seq((p: Parameters) => {

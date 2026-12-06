@@ -6,7 +6,8 @@
 	url = https://github.com/ucb-bar/libgemmini.git
 [submodule "software/gemmini-rocc-tests"]
 	path = software/gemmini-rocc-tests
-	url = https://github.com/Rakanic/gemmini-rocc-tests.git
+	url = https://github.com/ucb-bar/gemmini-rocc-tests.git
+	branch = dev
 [submodule "mxgen"]
 	path = mxgen
 	url = https://github.com/ucb-bar/MxGen.git

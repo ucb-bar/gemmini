@@ -1,0 +1,4 @@
+dim: 16
+type: bf16
+mesh_precision:                # per mesh row: product / accumulator float eXmY
+  - {rows: 0-15,  prod: e8m7, acc: e8m7}

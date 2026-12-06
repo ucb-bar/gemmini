@@ -112,6 +112,15 @@ class MxDualA8W4Dim8GemminiBoomConfig extends Config(
   new freechips.rocketchip.subsystem.WithEdgeDataBits(128) ++
   new chipyard.config.AbstractConfig)
 
+// Hardware from a libgemmini-format YAML (path relative to the chipyard root); mem.bus_bytes sets the system bus
+class YamlGemminiRocket(path: String) extends Config(
+  new gemmini.WithYamlGemmini(path) ++
+  new freechips.rocketchip.rocket.WithNHugeCores(1) ++
+  new chipyard.config.WithSystemBusWidth(mx.readYaml(path).busBits) ++
+  new freechips.rocketchip.subsystem.WithEdgeDataBits(128) ++
+  new chipyard.config.AbstractConfig)
+class MxYamlGemminiRocketConfig extends YamlGemminiRocket("generators/gemmini/mxconfigs/mx_d16_allfmtx2_asym_lut_vpu_bus128.yaml")
+
 // BF16 baseline (non-MX Gemmini) on the MX Rocket SoC
 class BF16Dim16GemminiRocketConfig extends Config(
   new gemmini.GemminiBF16Dim16BaselineConfig ++

@@ -32,7 +32,8 @@ class Gemmini[T <: Data : Arithmetic, U <: Data, V <: Data](val config: GemminiA
     opcodes = config.opcodes,
     nPTWPorts = if (config.use_shared_tlb) 1 else 2) {
 
-  Files.write(Paths.get(config.headerFilePath), config.generateHeader().getBytes(StandardCharsets.UTF_8))
+  if (config.headerFileName.nonEmpty)   // MX / BF16 configs: software reads the hardware's params YAML instead
+    Files.write(Paths.get(config.headerFilePath), config.generateHeader().getBytes(StandardCharsets.UTF_8))
   if (System.getenv("GEMMINI_ONLY_GENERATE_GEMMINI_H") == "1") {
     System.exit(1)
   }

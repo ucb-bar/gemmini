@@ -120,6 +120,7 @@ object GemminiFPConfigs {
   // BF16 baselines for the MX builds: plain Gemmini (BF16 FMA PEs, FP32 acc) + dual VPU, memory side as
   // standaloneMxFPConfig
   lazy val BF16BaselineConfig = BF16DefaultConfig.copy(
+    headerFileName = "",
     // spad rows / elem_t follow the storage types, which defaultFPConfig leaves at FP32
     inputStorageType = Float(8, 8),
     weightStorageType = Float(8, 8),
@@ -135,10 +136,9 @@ object GemminiFPConfigs {
     reservation_station_entries_ld = 32,
   )
   // mesh rows sum in BF16 (= spatialArrayOutputType), not FP32
-  private def bf16Dim(dim: Int) = BF16BaselineConfig.copy(meshRows = dim, meshColumns = dim,
+  def bf16Dim(dim: Int) = BF16BaselineConfig.copy(meshRows = dim, meshColumns = dim,
     meshAccPrecisionList = Seq.fill(dim)(Float(8, 8)),
-    has_vpu = true, vpu_params = gemmini.vpu.VpuParams(units = 2, lanes = dim, expSub = true, expSum = true),
-    headerFileName = s"gemmini_params_bf16_dim${dim}_vpu.h")
+    has_vpu = true, vpu_params = gemmini.vpu.VpuParams(units = 2, lanes = dim, expSub = true, expSum = true))
   lazy val BF16Dim16BaselineConfig = bf16Dim(16)
 
 
