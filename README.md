@@ -33,10 +33,17 @@ MxGemmini extends Gemmini with OCP microscaling (MX) floating point for mixed-pr
 | `MxE4M3Fp4E3M2LutBf16Dim32GemminiBoomBw2IF128Config` | 32x32 on BOOM, BF16 arithmetic |
 
 ```shell
-cd software/gemmini-rocc-tests && ./build_rocc.sh mx
-cd ../../../../sims/vcs && make CONFIG=MxGemminiRocketConfig run-binary \
+cd ./software/gemmini-rocc-tests && ./build_rocc.sh mx
+cd chipyard/sims/vcs && make CONFIG=MxGemminiRocketConfig run-binary \
     BINARY=../../generators/gemmini/software/gemmini-rocc-tests/build_rocc/mx/matmul_tiled_fp8_64x64-baremetal
 ```
+
+MxGemmini also comes with a spike based functional simulator and timing model under the mxgemmini extension. 
+```shell
+cd ./software/libgemmini
+spike --extension=mxgemmini ../gemmini-rocc-tests/build_rocc/mx/matmul_tiled_fp8_64x64-baremetal
+```
+
 
 Gemmini
 ====================================
