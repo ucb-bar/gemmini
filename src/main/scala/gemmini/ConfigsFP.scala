@@ -134,6 +134,7 @@ object GemminiFPConfigs {
     spad_writer_dma_width = 512,
     max_in_flight_mem_reqs = 32,
     reservation_station_entries_ld = 32,
+    acc_store_to_spad = true,
   )
   // mesh rows sum in BF16 (= spatialArrayOutputType), not FP32
   def bf16Dim(dim: Int) = BF16BaselineConfig.copy(meshRows = dim, meshColumns = dim,

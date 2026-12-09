@@ -523,7 +523,7 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
 
     // requant FP8 output -> spad banks via a bio.write source (2-beat write, consume on beat 2); non-MX STORE_SPAD
     // uses the same path, one acc row per spad row
-    val requant_to_spad = if (ex_write_to_spad && !config.use_tl_ext_mem) {
+    val requant_to_spad = if (ex_write_to_spad && acc_store_to_spad && !config.use_tl_ext_mem) {
       write_issue_q.io.deq.valid && write_issue_q.io.deq.bits.dest.asBool &&
         write_issue_q.io.deq.bits.laddr.is_acc_addr && !write_issue_q.io.deq.bits.laddr.is_garbage()
     } else false.B

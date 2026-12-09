@@ -44,6 +44,8 @@ cd ./software/libgemmini
 spike --extension=mxgemmini ../gemmini-rocc-tests/build_rocc/mx/matmul_tiled_fp8_64x64-baremetal
 ```
 
+*The last commit before MxGemmini is `b82d49c`.*
+
 
 Gemmini
 ====================================

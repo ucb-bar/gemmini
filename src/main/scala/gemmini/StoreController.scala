@@ -177,9 +177,10 @@ class StoreController[T <: Data : Arithmetic, U <: Data, V <: Data](config: Gemm
   // stride bit 31: absolute row step from the loop's store unit (MX), not scaled by the live mx_stride
   val dst_stride_abs = dst_spad_stride(31)
   val dst_row_step = if (config.use_mx_scaling) Mux(dst_stride_abs, dst_spad_stride(30, 0), dst_spad_stride * mx_stride)
-                     else Mux(dst_stride_abs, 1.U, dst_spad_stride)
+                     else if (acc_store_to_spad) Mux(dst_stride_abs, 1.U, dst_spad_stride)
+                     else dst_spad_stride
   // non-MX: each DIM-col block of the stored rows is one spad tile of block_rows rows (MX packs blocks into its rows)
-  val dst_block_offset = if (config.use_mx_scaling) 0.U else block_counter * block_rows.U * dst_row_step
+  val dst_block_offset = if (config.use_mx_scaling || !acc_store_to_spad) 0.U else block_counter * block_rows.U * dst_row_step
   val current_dst_spad_addr = dst_spad_addr.asUInt + row_counter * dst_row_step + dst_block_offset
 
   val pool_row_addr = localaddr + (orow * pool_ocols +& ocol)

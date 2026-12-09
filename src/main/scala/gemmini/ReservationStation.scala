@@ -678,7 +678,7 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
   // Explicitly mark "opb" in all ld/st queues entries as being invalid.
   // This helps us to reduce the total reservation table area
   // with STORE_SPAD, store entries keep opb (the acc rows read) so younger matmuls wait (WAR)
-  (if (ex_write_to_spad) Seq(entries_ld) else Seq(entries_ld, entries_st)).foreach { entries_type =>
+  (if (ex_write_to_spad && acc_store_to_spad) Seq(entries_ld) else Seq(entries_ld, entries_st)).foreach { entries_type =>
     entries_type.foreach { e =>
       e.bits.opb.valid := false.B
       e.bits.opb.bits := DontCare

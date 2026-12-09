@@ -112,6 +112,7 @@ object GemminiMxFPConfigs {
     ex_read_from_spad = true,
     ex_read_from_acc = true,
     ex_write_to_spad = true,
+    acc_store_to_spad = true,
     ex_write_to_acc = true,
     hardcode_d_to_garbage_addr = false,
     has_normalizations = false,

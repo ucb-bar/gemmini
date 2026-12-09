@@ -86,6 +86,7 @@ case class GemminiArrayConfig[T <: Data : Arithmetic, U <: Data, V <: Data](
                                                                              ex_read_from_spad: Boolean = true,
                                                                              ex_read_from_acc: Boolean = true,
                                                                              ex_write_to_spad: Boolean = true,
+                                                                             acc_store_to_spad: Boolean = false,  // STORE_SPAD of acc rows writes the internal scratchpad (needs ex_write_to_spad)
                                                                              ex_write_to_acc: Boolean = true,
 
                                                                              hardcode_d_to_garbage_addr: Boolean = false,
