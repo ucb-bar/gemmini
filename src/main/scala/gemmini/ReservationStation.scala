@@ -30,6 +30,10 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
   val block_rows = tileRows * meshRows
   val block_cols = tileColumns * meshColumns
 
+  private val n_vec_entries = if (has_vpu || spad_requant_en) res_max_per_type min 16 else 1   // = n_vec below
+  val n_all_entries = reservation_station_entries_ld + reservation_station_entries_ex + reservation_station_entries_st +
+    n_vec_entries
+
   val max_instructions_completed_per_type_per_cycle = 2 // Every cycle, at most two instructions of a single "type" (ld/st/ex) can be completed: one through the io.completed port, and the other if it is a "complete-on-issue" instruction
 
   val io = IO(new Bundle {
@@ -41,6 +45,7 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
       val ld = new ReservationStationIssue(cmd_t, ROB_ID_WIDTH)
       val st = new ReservationStationIssue(cmd_t, ROB_ID_WIDTH)
       val ex = new ReservationStationIssue(cmd_t, ROB_ID_WIDTH)
+      val vec = new ReservationStationIssue(cmd_t, ROB_ID_WIDTH)   // VPU_EXEC / SPAD_REQUANT
     }
 
     val conv_ld_completed = Output(UInt(log2Up(max_instructions_completed_per_type_per_cycle+1).W))
@@ -53,6 +58,18 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
 
     val busy = Output(Bool())
 
+    // vector queue: 0 = VPU idle, 1 = SPAD_REQUANT may start, 2 = FP4 SPAD_REQUANT may start; pending requant banks
+    val vec_unit_ready = Input(Vec(3, Bool()))
+    val vec_sr_fp4_waiting = Output(Bool())   // an FP4 SPAD_REQUANT is next and only waits for its unit
+    val vec_pending_banks = Input(UInt(sp_banks.W))
+    // MX single-element mode: a tile's preload C address is its 16-row acc group + a column-group offset (j * 4)
+    val mx_packed_acc = Input(Bool())
+    val vec_free = Output(UInt(5.W))   // free vector-queue entries
+    val ld_free = Output(UInt(log2Up(reservation_station_entries_ld + 1).W))   // free load-queue entries
+    // has_loop_retire_counter: entry valid bits and this cycle's allocation (one-hot), order ld ++ ex ++ st ++ vec
+    val entry_valid = Option.when(has_loop_retire_counter)(Output(UInt(n_all_entries.W)))
+    val alloc_oh = Option.when(has_loop_retire_counter)(Output(UInt(n_all_entries.W)))
+
     val counter = new CounterEventIO()
   })
 
@@ -64,11 +81,25 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
   val ldqu = 0.U(2.W)
   val exqu = 1.U(2.W)
   val stqu = 2.U(2.W)
+  // 4th queue: VPU_EXEC / SPAD_REQUANT (one entry, never allocated, when neither unit is built)
+  val vecq = 3
+  val vecqu = 3.U(2.W)
+  val has_vec = has_vpu || spad_requant_en
+  val n_vec = if (has_vec) res_max_per_type min 16 else 1   // a block's vector work enters at once (ids fit the per-type width)
 
   class OpT extends Bundle {
     val start = local_addr_t.cloneType
     val end = local_addr_t.cloneType
     val wraps_around = Bool()
+
+    // conservative spad bank mask of [start, end)
+    def sp_banks_mask(dummy: Int = 0): UInt = {
+      val last = WireInit(end); last.data := Mux(end.data === start.data, end.data, end.data - 1.U)   // end is exclusive
+      val lo = start.sp_bank(); val hi = last.sp_bank()
+      val all = wraps_around || hi < lo || end.is_acc_addr
+      Mux(start.is_acc_addr || start.is_garbage(), 0.U,
+        VecInit((0 until sp_banks).map(b => all || (b.U >= lo && b.U <= hi))).asUInt)
+    }
 
     def overlaps(other: OpT): Bool = {
       ((other.start <= start && (start < other.end || other.wraps_around)) ||
@@ -108,8 +139,13 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
     val deps_ld = Vec(reservation_station_entries_ld, Bool())
     val deps_ex = Vec(reservation_station_entries_ex, Bool())
     val deps_st = Vec(reservation_station_entries_st, Bool())
+    val deps_vec = Vec(n_vec, Bool())
+    val opc = UDValid(new OpT)   // vector entries only: src2
+    val opd = UDValid(new OpT)   // vector entries only: second destination (EXPSUM row sums)
+    val reads_act0 = Bool()      // ex entries: issued under a scale config that may read act half 0
 
-    def ready(dummy: Int = 0): Bool = !(deps_ld.reduce(_ || _) || deps_ex.reduce(_ || _) || deps_st.reduce(_ || _))
+    def ready(dummy: Int = 0): Bool = !(deps_ld.reduce(_ || _) || deps_ex.reduce(_ || _) || deps_st.reduce(_ || _) ||
+      deps_vec.reduce(_ || _))
 
     // Debugging signals
     val allocated_at = UInt(instructions_allocated.getWidth.W)
@@ -122,8 +158,9 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
   val entries_ld = Reg(Vec(reservation_station_entries_ld, UDValid(new Entry)))
   val entries_ex = Reg(Vec(reservation_station_entries_ex, UDValid(new Entry)))
   val entries_st = Reg(Vec(reservation_station_entries_st, UDValid(new Entry)))
+  val entries_vec = Reg(Vec(n_vec, UDValid(new Entry)))
 
-  val entries = entries_ld ++ entries_ex ++ entries_st
+  val entries = entries_ld ++ entries_ex ++ entries_st ++ entries_vec
 
   val empty_ld = !entries_ld.map(_.valid).reduce(_ || _)
   val empty_ex = !entries_ex.map(_.valid).reduce(_ || _)
@@ -138,6 +175,8 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
   val utilization = PopCount(entries.map(e => e.valid)) // TODO it may be cheaper to count the utilization in a register, rather than performing a PopCount
   val solitary_preload = RegInit(false.B) // This checks whether or not the reservation station received a "preload" instruction, but hasn't yet received the following "compute" instruction
   io.busy := !empty && !(utilization === 1.U && solitary_preload)
+  io.vec_free := PopCount(entries_vec.map(!_.valid))
+  io.ld_free := PopCount(entries_ld.map(!_.valid))
   
   // Tell the conv and matmul FSMs if any of their issued instructions completed
   val conv_ld_issue_completed = WireInit(false.B)
@@ -179,9 +218,13 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
   val new_allocs_oh_ld = Wire(Vec(reservation_station_entries_ld, Bool()))
   val new_allocs_oh_ex = Wire(Vec(reservation_station_entries_ex, Bool()))
   val new_allocs_oh_st = Wire(Vec(reservation_station_entries_st, Bool()))
+  val new_allocs_oh_vec = Wire(Vec(n_vec, Bool()))
 
-  val new_entry_oh = new_allocs_oh_ld ++ new_allocs_oh_ex ++ new_allocs_oh_st
+  val new_entry_oh = new_allocs_oh_ld ++ new_allocs_oh_ex ++ new_allocs_oh_st ++ new_allocs_oh_vec
   new_entry_oh.foreach(_ := false.B)
+  require(entries.length == n_all_entries)
+  io.entry_valid.foreach(_ := VecInit(entries.map(_.valid)).asUInt)
+  io.alloc_oh.foreach(_ := VecInit(new_entry_oh).asUInt)
 
   val alloc_fire = io.alloc.fire
 
@@ -268,13 +311,23 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
     dst.bits.start := cmd.rs2(31, 0).asTypeOf(local_addr_t)
     when (funct === PRELOAD_CMD) {
       val preload_rows = cmd.rs2(48 + log2Up(block_rows + 1) - 1, 48) * c_stride
+      // packed MX acc: low C-address bits pick a column group; range the whole group's rows
+      when (io.mx_packed_acc && !MxCmdMode.quad(io.alloc.bits.mxMode.wgt) && dst.bits.start.is_acc_addr) {
+        dst.bits.start.data := cmd.rs2(31, 0).asTypeOf(local_addr_t).data & (~(block_rows - 1).U(dst.bits.start.data.getWidth.W)).asUInt
+      }
       dst.bits.end := dst.bits.start + preload_rows
       dst.bits.wraps_around := dst.bits.start.add_with_overflow(preload_rows)._2
     }.elsewhen(funct === STORE_SPAD_CMD) {
       // TODO: make it so that spad move has its own load config states
       val mv_cols = cmd.rs2(32 + mvout_cols_bits - 1, 32)
       val mv_rows = cmd.rs2(48 + mvout_rows_bits - 1, 48)
-      val mvout_dst_rows = mv_rows // * mv_cols
+      // MX absolute row step (rs1 bit 63); BF16 store (rs2[63]): bf16Beats consecutive beats per row at dst + r*step
+      val st_step = cmd.rs1(62, 32)
+      val geom = MxGeom(block_cols)
+      val bf16_beats = geom.bf16Beats max 8
+      val tiled_span = (geom.codeBeats - 1) * geom.kTileRows
+      val mvout_dst_rows = if (use_mx_scaling) Mux(cmd.rs1(63),
+        Mux(cmd.rs2(63), (mv_rows - 1.U) * st_step + bf16_beats.U, mv_rows * st_step + tiled_span.U), mv_rows) else mv_rows
 
       dst.bits.start := cmd.rs1(31, 0).asTypeOf(local_addr_t)
       dst.bits.end := dst.bits.start + mvout_dst_rows
@@ -311,17 +364,56 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
     }
 
     val is_load = funct === LOAD_CMD || funct === LOAD2_CMD || funct === LOAD3_CMD || (funct === CONFIG_CMD && config_cmd_type === CONFIG_LOAD)
-    val is_ex = funct === PRELOAD_CMD || funct_is_compute || (funct === CONFIG_CMD && config_cmd_type === CONFIG_EX)
+    val is_ex = funct === PRELOAD_CMD || funct_is_compute || (funct === CONFIG_CMD && config_cmd_type === CONFIG_EX) || (use_mx_scaling.B && funct === CONFIG_SCALE_MEM)
     val is_store = funct === STORE_CMD || funct === STORE_SPAD_CMD || (funct === CONFIG_CMD && (config_cmd_type === CONFIG_STORE || config_cmd_type === CONFIG_NORM))
     val is_norm = funct === CONFIG_CMD && config_cmd_type === CONFIG_NORM // normalization commands are a subset of store commands, so they still go in the store queue
+
+    val is_vpu = has_vpu.B && funct === VPU_EXEC
+    val is_sreq = spad_requant_en.B && funct === SPAD_REQUANT
+    val is_vec = is_vpu || is_sreq
 
     new_entry.q := Mux1H(Seq(
       is_load -> ldqu,
       is_store -> stqu,
-      is_ex -> exqu
+      is_ex -> exqu,
+      is_vec -> vecqu
     ))
 
-    assert(is_load || is_store || is_ex)
+    assert(is_load || is_store || is_ex || is_vec)
+
+    // vector entries: opa = dst (written), opb = src1, opc = src2; spad row ranges (rows / M*N sizes, conservative)
+    def spRange(start: UInt, n: UInt): UDValid[OpT] = {
+      val o = Wire(UDValid(new OpT))
+      val la = WireInit(0.U.asTypeOf(local_addr_t))
+      la.data := start
+      o.valid := true.B
+      o.bits.start := la
+      o.bits.end := la + n
+      o.bits.wraps_around := (start +& n) > local_addr_t.spRows.U
+      o
+    }
+    new_entry.opc.valid := false.B
+    new_entry.opc.bits := DontCare
+    new_entry.opd.valid := false.B
+    new_entry.opd.bits := DontCare
+    when (is_vpu) {
+      val vc = gemmini.vpu.VpuCmd.decode(cmd.rs1, cmd.rs2, log2Ceil(local_addr_t.spRows))
+      val (dstRows, src2Rows, dst2Rows) = gemmini.vpu.VpuCmd.footprints(vc)
+      new_entry.opa_is_dst := true.B
+      new_entry.opa := spRange(vc.dst, dstRows)
+      new_entry.opb := spRange(vc.src1, vc.rows)
+      new_entry.opc := spRange(vc.src2, src2Rows)
+      new_entry.opc.valid := gemmini.vpu.VpuOp.usesSrc2(vc.op)
+      if (vpu_params.expSum) {
+        new_entry.opd := spRange(vc.dst2, dst2Rows)
+        new_entry.opd.valid := gemmini.vpu.VpuOp.hasDst2(vc.op)
+      }
+    }.elsewhen (is_sreq) {
+      val sc = SpadRequantCmd.decode(cmd.rs1, cmd.rs2, log2Ceil(local_addr_t.spRows))
+      new_entry.opa_is_dst := true.B
+      new_entry.opa := spRange(sc.dst, SpadRequantRows.dst(sc, block_cols))   // spad rows are block_cols (DIM) bytes
+      new_entry.opb := spRange(sc.src, SpadRequantRows.src(sc, block_cols))
+    }
 
     val not_config = !new_entry.is_config
     when (is_load) {
@@ -378,6 +470,45 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
       new_entry.deps_st := VecInit(entries_st.map { e => e.valid }) // same q
     }
 
+    // ---- 4th (vector) queue dependencies. ov = row-range overlap of valid operands ----
+    def ov(a: UDValid[OpT], b: UDValid[OpT]): Bool = a.valid && b.valid && a.bits.overlaps(b.bits)
+    def ovAny(as: Seq[UDValid[OpT]], bs: Seq[UDValid[OpT]]): Bool = (for (a <- as; b <- bs) yield ov(a, b)).reduce(_ || _)
+    def opsOf(e: Entry): Seq[UDValid[OpT]] = Seq(e.opa, e.opb, e.opc, e.opd)
+    // e writes opa (when opa_is_dst) and opd (when valid); conflict unless both sides only read
+    def conflicts(n: Entry, e: Entry): Bool =
+      (n.opa_is_dst && ovAny(Seq(n.opa), opsOf(e))) || (e.opa_is_dst && ovAny(opsOf(n), Seq(e.opa))) ||
+        ovAny(Seq(n.opd), opsOf(e)) || ovAny(opsOf(n), Seq(e.opd))
+    val is_scale_cfg = use_mx_scaling.B && funct === CONFIG_SCALE_MEM
+    // BF16 spad stores share the requantizer with SPAD_REQUANT; only quantized stores are ordered against it
+    def bf16_store(c: RoCCCommand): Bool = c.inst.funct === STORE_SPAD_CMD && c.rs2(63)
+    // SPAD_REQUANT writes act half 0; a managed non-resident config reading act half 1 need not wait
+    val scale_cfg_after_sr = is_scale_cfg && !(cmd.rs2(17) && cmd.rs1(60) && !cmd.rs1(63))
+    // a resident SPAD_REQUANT waits for older ex entries whose config may read act half 0 (scale WAR)
+    val cfg_reads_act0 = RegInit(true.B)
+    when (io.alloc.fire && is_scale_cfg) { cfg_reads_act0 := scale_cfg_after_sr }
+    new_entry.reads_act0 := Mux(is_scale_cfg, scale_cfg_after_sr, cfg_reads_act0)
+    val sr_resident = is_sreq && cmd.rs1(29)
+    when (is_vec) {
+      // after older ld/ex/st with row conflicts; SPAD_REQUANT also after every older store (shared requantizer)
+      new_entry.deps_ld := VecInit(entries_ld.map { e => e.valid && !e.bits.is_config && conflicts(new_entry, e.bits) })
+      new_entry.deps_ex := VecInit(entries_ex.map { e => e.valid && (conflicts(new_entry, e.bits) ||
+        (sr_resident && e.bits.reads_act0)) })
+      new_entry.deps_st := VecInit(entries_st.map { e => e.valid && ((is_sreq && !bf16_store(e.bits.cmd.cmd)) ||
+        conflicts(new_entry, e.bits)) })
+      // vector entries: SPAD_REQUANT in order, VPUs side by side; across units ordered by row conflicts and shared
+      // read banks (one always-winning VPU read port per bank). opa = destination, opb / opc = sources
+      def read_banks(x: Entry): UInt = Seq(x.opb, x.opc).map(o => Mux(o.valid, o.bits.sp_banks_mask(), 0.U)).reduce(_ | _)
+      new_entry.deps_vec := VecInit(entries_vec.map { e => e.valid &&
+        ((is_sreq && e.bits.cmd.cmd.inst.funct === SPAD_REQUANT) || conflicts(new_entry, e.bits) ||
+          (read_banks(new_entry) & read_banks(e.bits)) =/= 0.U) })
+    }.otherwise {
+      // ld/ex/st after conflicting older vector entries; stores and act-half-0 CONFIG_SCALE_MEM after an older SPAD_REQUANT
+      new_entry.deps_vec := VecInit(entries_vec.map { e => e.valid && !new_entry.is_config && (conflicts(new_entry, e.bits) ||
+        (((is_store && !bf16_store(cmd)) || scale_cfg_after_sr) && e.bits.cmd.cmd.inst.funct === SPAD_REQUANT)) })
+    }
+    // CONFIG_SCALE_MEM has no spad operands: skip the false RAW against queued mvins
+    when (is_scale_cfg) { new_entry.deps_ld := VecInit(Seq.fill(reservation_station_entries_ld)(false.B)) }
+
     new_entry.allocated_at := instructions_allocated
 
     new_entry.complete_on_issue := new_entry.is_config && new_entry.q =/= exqu
@@ -385,7 +516,8 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
     Seq(
       (ldqu, entries_ld, new_allocs_oh_ld, reservation_station_entries_ld),
       (exqu, entries_ex, new_allocs_oh_ex, reservation_station_entries_ex),
-      (stqu, entries_st, new_allocs_oh_st, reservation_station_entries_st))
+      (stqu, entries_st, new_allocs_oh_st, reservation_station_entries_st),
+      (vecqu, entries_vec, new_allocs_oh_vec, n_vec))
       .foreach { case (q, entries_type, new_allocs_type, entries_count) =>
         when (new_entry.q === q) {
           val is_full = PopCount(Seq(dst.valid, op1.valid, op2.valid)) > 1.U
@@ -431,11 +563,27 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
     }
   }
 
+  def entry_sp_banks(e: UDValid[Entry]): UInt =
+    Seq(e.bits.opa, e.bits.opb, e.bits.opc, e.bits.opd).map(o => Mux(o.valid, o.bits.sp_banks_mask(), 0.U)).reduce(_ | _)
+  val vec_unit_ready = io.vec_unit_ready
+  val vec_pending_banks = io.vec_pending_banks
+
+  // (after the bank gate too: holding the accumulator side while a store still owes this SR's banks would deadlock)
+  io.vec_sr_fp4_waiting := entries_vec.map(e => e.valid && e.bits.ready() && !e.bits.issued &&
+    e.bits.cmd.cmd.inst.funct === SPAD_REQUANT && (e.bits.cmd.cmd.rs2(32) || e.bits.cmd.cmd.rs2(33)) &&
+    (entry_sp_banks(e) & vec_pending_banks) === 0.U).reduce(_ || _)
   // Issue commands which are ready to be issued
-  Seq((ldq, io.issue.ld, entries_ld), (exq, io.issue.ex, entries_ex), (stq, io.issue.st, entries_st))
+  Seq((ldq, io.issue.ld, entries_ld), (exq, io.issue.ex, entries_ex), (stq, io.issue.st, entries_st),
+    (vecq, io.issue.vec, entries_vec))
     .foreach { case (q, io, entries_type) =>
 
-    val issue_valids = entries_type.map(e => e.valid && e.bits.ready() && !e.bits.issued)
+    // a vector entry also needs its unit free and no queued requant rows in its spad banks
+    def unit_ok(e: UDValid[Entry]): Bool = if (q != vecq) true.B else
+      Mux(e.bits.cmd.cmd.inst.funct === SPAD_REQUANT, Mux(e.bits.cmd.cmd.rs2(32) || e.bits.cmd.cmd.rs2(33),
+        vec_unit_ready(2), vec_unit_ready(1)),
+        vec_unit_ready(0)) &&
+        (entry_sp_banks(e) & vec_pending_banks) === 0.U
+    val issue_valids = entries_type.map(e => e.valid && e.bits.ready() && !e.bits.issued && unit_ok(e))
     val issue_sel = PriorityEncoderOH(issue_valids)
     val issue_id = OHToUInt(issue_sel)
     val global_issue_id = Cat(q.U(2.W), issue_id.pad(log2Up(res_max_per_type)))
@@ -461,12 +609,13 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
       }
 
       // Update the "deps" vectors of all instructions which depend on the one that is being issued
-      Seq((ldq, entries_ld), (exq, entries_ex), (stq, entries_st))
+      Seq((ldq, entries_ld), (exq, entries_ex), (stq, entries_st), (vecq, entries_vec))
         .foreach { case (q_, entries_type_) =>
 
         entries_type_.zipWithIndex.foreach { case (e, i) =>
-          val deps_type = if (q == ldq) e.bits.deps_ld else if (q == exq) e.bits.deps_ex else e.bits.deps_st
-          if ((q == q_) && (q_ != stq)) {
+          val deps_type = if (q == ldq) e.bits.deps_ld else if (q == exq) e.bits.deps_ex
+            else if (q == stq) e.bits.deps_st else e.bits.deps_vec
+          if ((q == q_) && (q_ != stq) && (q_ != vecq)) {
             deps_type(issue_id) := false.B // TODO(richard): normal mvouts should not be blocked until complete
           } else {
             when (issue_entry.bits.complete_on_issue) {
@@ -519,18 +668,30 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
       
       assert(entries_st(issue_id).valid)
     }.otherwise {
-      assert(queue_type =/= 3.U)
+      assert(has_vec.B, "vector-queue completion without a vector queue")
+      entries.foreach(_.bits.deps_vec(issue_id) := false.B)
+      entries_vec(issue_id).valid := false.B
+      assert(entries_vec(issue_id).valid)
     }
   }
 
   // Explicitly mark "opb" in all ld/st queues entries as being invalid.
   // This helps us to reduce the total reservation table area
-  Seq(entries_ld, entries_st).foreach { entries_type =>
+  // with STORE_SPAD, store entries keep opb (the acc rows read) so younger matmuls wait (WAR)
+  (if (ex_write_to_spad && acc_store_to_spad) Seq(entries_ld) else Seq(entries_ld, entries_st)).foreach { entries_type =>
     entries_type.foreach { e =>
       e.bits.opb.valid := false.B
       e.bits.opb.bits := DontCare
     }
   }
+  // opc (src2) exists only in vector entries
+  Seq(entries_ld, entries_ex, entries_st).foreach(_.foreach { e =>
+    e.bits.opc.valid := false.B
+    e.bits.opc.bits := DontCare
+    e.bits.opd.valid := false.B
+    e.bits.opd.bits := DontCare
+  })
+  if (!has_vec) entries_vec.foreach(_.valid := false.B)
 
   // val utilization = PopCount(entries.map(e => e.valid))
   val utilization_ld_q_unissued = PopCount(entries.map(e => e.valid && !e.bits.issued && e.bits.q === ldqu))
@@ -560,7 +721,7 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
 
   val cycles_since_issue = RegInit(0.U(16.W))
 
-  when (io.issue.ld.fire || io.issue.st.fire || io.issue.ex.fire || !io.busy || io.completed.fire) {
+  when (io.issue.ld.fire || io.issue.st.fire || io.issue.ex.fire || io.issue.vec.fire || !io.busy || io.completed.fire) {
     cycles_since_issue := 0.U
   }.elsewhen(io.busy) {
     cycles_since_issue := cycles_since_issue + 1.U

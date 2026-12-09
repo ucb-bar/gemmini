@@ -1,0 +1,12 @@
+dim: 16
+type: mx
+formats: [fp4, e3m2, e2m3, e4m3, e5m2]
+dual_throughput: [e3m2, e2m3, e4m3, e5m2]
+features: [asym, lut, vpu]
+mesh_precision:                # per mesh row: product / accumulator float eXmY
+  - {rows: 0-7,   prod: e4m3, acc: e4m4}
+  - {rows: 8-9,   prod: e4m3, acc: e4m5}
+  - {rows: 10-14, prod: e4m3, acc: e4m6}
+  - {rows: 15,    prod: e4m3, acc: e8m7}
+perf:                          # config/perf_config.h parameters
+  mem.bus_bytes: 16

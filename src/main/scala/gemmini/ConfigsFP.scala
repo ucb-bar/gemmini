@@ -48,10 +48,14 @@ object GemminiFPConfigs {
     max_in_flight_mem_reqs = 16,
     use_dedicated_tl_port = false,
     use_shared_ext_mem = false,
+    // MX scaling is the default; this is a non-MX (FP) config
+    use_mx_scaling = false,
     inputType = Float(8, 24),
     weightType = Float(8, 24),
     accType = Float(8, 24),
-
+    weightStorageType = Float(8, 24),
+    inputStorageType = Float(8, 24),
+    accStorageType = Float(8, 24),
     spatialArrayInputType = Float(8, 24),
     spatialArrayWeightType = Float(8, 24),
     spatialArrayOutputType = Float(8, 24),
@@ -92,26 +96,51 @@ object GemminiFPConfigs {
                                               )
  
   //FP16 Half Precision Configuration
-  val FP16DefaultConfig = defaultFPConfig.copy(inputType = Float(5, 11), weightType = Float(5, 11), accType = Float(8, 24), spatialArrayInputType = Float(5, 11), spatialArrayWeightType = Float(5, 11), spatialArrayOutputType = Float(5, 11),
+  val FP16DefaultConfig = defaultFPConfig.copy(inputType = Float(5, 11), weightType = Float(5, 11), accType = Float(8, 24), inputStorageType = Float(5, 11), weightStorageType = Float(5, 11), accStorageType = Float(8, 24), spatialArrayInputType = Float(5, 11), spatialArrayWeightType = Float(5, 11), spatialArrayOutputType = Float(5, 11),
                                                tile_latency = 2,
                                                mvin_scale_args = Some(ScaleArguments((t: Float, u: Float) => t * u, 4, Float(5, 11), -1, identity = "1.0", c_str="((x) * (scale))")),
                                                mvin_scale_acc_args = Some(ScaleArguments((t: Float, u: Float) => t * u, 4, Float(5, 11), -1, identity = "1.0", c_str="((x) * (scale))")),
                                               )
   
   //Bfloat16 Brain-half Precision Configuration
-  val BF16DefaultConfig = defaultFPConfig.copy(inputType = Float(8, 8), weightType = Float(8, 8), accType = Float(8, 24), spatialArrayInputType = Float(8, 8), spatialArrayWeightType = Float(8, 8), spatialArrayOutputType = Float(8, 8),
+  val BF16DefaultConfig = defaultFPConfig.copy(inputType = Float(8, 8), weightType = Float(8, 8), accType = Float(8, 24), inputStorageType = Float(8, 8), weightStorageType = Float(8, 8), accStorageType = Float(8, 24), spatialArrayInputType = Float(8, 8), spatialArrayWeightType = Float(8, 8), spatialArrayOutputType = Float(8, 8),
                                                tile_latency = 2,
                                                mvin_scale_args = Some(ScaleArguments((t: Float, u: Float) => t * u, 4, Float(8, 24), -1, identity = "1.0", c_str="((x) * (scale))")),
                                                mvin_scale_acc_args = Some(ScaleArguments((t: Float, u: Float) => t * u, 4, Float(8, 24), -1, identity = "1.0", c_str="((x) * (scale))")),
                                               )
 
   //Bfloat16 Brain-half Precision Configuration 8x8 array
-  val BF16Default8Config = defaultFPConfig.copy(inputType = Float(8, 8), weightType = Float(8, 8), accType = Float(8, 24), spatialArrayInputType = Float(8, 8), spatialArrayWeightType = Float(8, 8), spatialArrayOutputType = Float(8, 8),
+  val BF16Default8Config = defaultFPConfig.copy(inputType = Float(8, 8), weightType = Float(8, 8), accType = Float(8, 24), inputStorageType = Float(8, 8), weightStorageType = Float(8, 8), accStorageType = Float(8, 24), spatialArrayInputType = Float(8, 8), spatialArrayWeightType = Float(8, 8), spatialArrayOutputType = Float(8, 8),
                                                meshRows = 8, meshColumns = 8,
                                                tile_latency = 2,
                                                mvin_scale_args = Some(ScaleArguments((t: Float, u: Float) => t * u, 4, Float(8, 24), -1, identity = "1.0", c_str="((x) * (scale))")),
                                                mvin_scale_acc_args = Some(ScaleArguments((t: Float, u: Float) => t * u, 4, Float(8, 24), -1, identity = "1.0", c_str="((x) * (scale))")),
                                               )
+
+  // BF16 baselines for the MX builds: plain Gemmini (BF16 FMA PEs, FP32 acc) + dual VPU, memory side as
+  // standaloneMxFPConfig
+  lazy val BF16BaselineConfig = BF16DefaultConfig.copy(
+    headerFileName = "",
+    // spad rows / elem_t follow the storage types, which defaultFPConfig leaves at FP32
+    inputStorageType = Float(8, 8),
+    weightStorageType = Float(8, 8),
+    dataflow = Dataflow.WS,
+    sp_singleported = false,
+    acc_banks = 2,
+    acc_sub_banks = 1,
+    dma_maxbytes = 64,
+    dma_buswidth = 512,
+    max_spad_writer_bytes = 64,
+    spad_writer_dma_width = 512,
+    max_in_flight_mem_reqs = 32,
+    reservation_station_entries_ld = 32,
+    acc_store_to_spad = true,
+  )
+  // mesh rows sum in BF16 (= spatialArrayOutputType), not FP32
+  def bf16Dim(dim: Int) = BF16BaselineConfig.copy(meshRows = dim, meshColumns = dim,
+    meshAccPrecisionList = Seq.fill(dim)(Float(8, 8)),
+    has_vpu = true, vpu_params = gemmini.vpu.VpuParams(units = 2, lanes = dim, expSub = true, expSum = true))
+  lazy val BF16Dim16BaselineConfig = bf16Dim(16)
 
 
   val chipFP32Config = FP32DefaultConfig.copy(sp_capacity=CapacityInKilobytes(32), acc_capacity=CapacityInKilobytes(8), dataflow=Dataflow.WS,
@@ -209,3 +238,10 @@ class GemminiBF16Default8Config extends Config((site, here, up) => {
   )
 })
 
+//===========BFLOAT16 16x16 baseline for the MX builds=========
+class GemminiBF16Dim16BaselineConfig extends Config((site, here, up) => {
+  case BuildRoCC => Seq((p: Parameters) => {
+    implicit val q = p; implicit val v = implicitly[ValName]
+    LazyModule(new Gemmini(GemminiFPConfigs.BF16Dim16BaselineConfig))
+  })
+})

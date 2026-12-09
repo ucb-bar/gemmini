@@ -36,12 +36,17 @@ object DSEBaseConfig {
     dataflow = Dataflow.OS,
     acc_capacity = CapacityInKilobytes(16),
     spad_read_delay = 1,
+    // MX scaling is the default; this is a non-MX (DSE) config
+    use_mx_scaling = false,
     dma_maxbytes = 128, // TODO get this from cacheblockbytes
     dma_buswidth = 128, // TODO get this from SystemBusKey
     aligned_to = 16,
     inputType = SInt(8.W),
     weightType = SInt(8.W),
     accType = SInt(32.W),
+    inputStorageType = SInt(8.W),
+    weightStorageType = SInt(8.W),
+    accStorageType = SInt(32.W),
     spatialArrayInputType = SInt(8.W),
     spatialArrayWeightType = SInt(8.W),
     spatialArrayOutputType = SInt(19.W),
@@ -96,7 +101,7 @@ object DSEConfigs{
   val baseConfig = base.copy(headerFileName = "gemmini_params_dse1.h")
   val wsOnlyConfig = baseConfig.copy(dataflow = Dataflow.WS, headerFileName = "gemmini_params_dse2.h")
   val bothDataflowsConfig = baseConfig.copy(dataflow = Dataflow.BOTH, headerFileName = "gemmini_params_dse3.h")
-  val highBitwidthConfig = baseConfig.copy(inputType = SInt(32.W), spatialArrayOutputType = SInt(32.W),
+  val highBitwidthConfig = baseConfig.copy(inputType = SInt(32.W), inputStorageType = SInt(32.W), spatialArrayOutputType = SInt(32.W),
     headerFileName = "gemmini_params_dse4.h")
   val largerDimConfig = baseConfig.copy(meshRows = 32, meshColumns = 32, spatialArrayOutputType = SInt(20.W),
     headerFileName = "gemmini_params_dse5.h")

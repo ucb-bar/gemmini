@@ -37,6 +37,24 @@ object GemminiISA {
   val STORE_SPAD_CMD = 23.U
   val LOOP_WS_CONFIG_SPAD_AB = 24.U
   val LOOP_WS_CONFIG_SPAD_C = 25.U
+  val CONFIG_SCALE_MEM = 26.U
+
+  // MX (microscaling) DMA data-movement ISA — parity with the Spike model
+  // (software/libgemmini/README.md funct table). Physical-only (bare-metal) addressing.
+  val MX_LOAD_SCALES = 27.U     // rs1[39:0] DRAM addr, rs1[63:40] pitch; rs2[31:0] bytes/row, [32] sel, [45:33] dest, [53:46] rows, [54] gated
+  val MX_LOAD_LUT    = 29.U     // DMA-load FP6 LUTs
+  val MX_LUT_DISABLE = 30.U     // clear runtime LUT-usage flag (MX_LOAD_LUT sets it; default off)
+  val LOOP_WS_CONFIG_SCALES = 31.U        // loop-integrated MX scales: rs1 = A-scale DRAM base, rs2 = B-scale base
+  val LOOP_WS_CONFIG_SCALE_STRIDES = 32.U // rs1/rs2 = A/B scale row pitch (bytes per E8M0 k-block row)
+  val SPAD_REQUANT = 34.U // rs1 = src[13:0] | dst[27:14] | tiled[28]; rs2 = M[15:0] | N[31:16]
+  val VPU_EXEC = 33.U // rs1 = src1[13:0] | src2[27:14] | dst[41:28] | rows[57:42]; rs2 = op[3:0] | bcast[4] | rlen[14:5] | imm[31:16]
+  val LOOP_WS_CONFIG_LUTS = 35.U // rs1 = act-in, rs2 = weight codebook DRAM addr (0 = not loop-managed)
+  val LOOP_WS_CONFIG_KMIX = 36.U  // mixed-K loop: rs1 = MXFP8 B DRAM base, rs2 = its row stride (the loop's B = low precision)
+  val LOOP_WS_CONFIG_KMASK = 37.U // mixed-K loop: per-K-block mask, 1 = low precision; rs1 = bits 63:0, rs2 = bits 127:64
+  val MX_SCALE_FMT = 38.U // mx_flex_scales: rs1 = a_fmt[2:0] | w_fmt[5:3] | out_fmt[8:6]; rs2 = a_base[7:0] | w_base[15:8] | out_base[23:16]
+  val LOOP_WS_CONFIG_KMIX_A = 39.U // mixed-K loop, activation side: rs1 = A DRAM base of the plain (kmask 0) K-blocks
+                                   // (E4M3-single, the loop's A stride); rs2[63:62] = their direct FP6 {direct, alt}
+
 
   // rs1[2:0] values
   val CONFIG_EX = 0.U
@@ -57,6 +75,7 @@ object GemminiISA {
   val RESET        = 16.U(7.W)
   val COMPUTE_CISC = 17.U(7.W)
 
+  val QUEUE_FREE   = 125.U(7.W)  // rd = free raw_cmd_q entries; answered at once, never enqueued
   val COUNTER_OP   = 126.U(7.W)
 
   //==========================================================================
@@ -90,10 +109,14 @@ object GemminiISA {
   val MVOUT_RS2_ADDR_WIDTH = 32
   val MVOUT_RS2_COLS_WIDTH = 16
   val MVOUT_RS2_ROWS_WIDTH = 16
+  val MX_CHUNK_ID_BITS = 3  // log2(maxChunks=8), supports DIM up to 64
 
   class MvoutRs2(mvout_rows_bits: Int, mvout_cols_bits: Int, local_addr_t: LocalAddr) extends Bundle {
-    val _spacer2 = UInt((MVOUT_RS2_ROWS_WIDTH - mvout_rows_bits).W)
-    val num_rows = UInt(mvout_rows_bits.W)
+    // reuse_tiled takes one bit from _spacer2 so mx_chunk_id and lower fields keep their bit positions.
+    val _spacer2    = UInt((MVOUT_RS2_ROWS_WIDTH - mvout_rows_bits - MX_CHUNK_ID_BITS - 1).W)
+    val reuse_tiled = Bool()
+    val mx_chunk_id = UInt(MX_CHUNK_ID_BITS.W)
+    val num_rows    = UInt(mvout_rows_bits.W)
     val _spacer1 = UInt((MVOUT_RS2_COLS_WIDTH - mvout_cols_bits).W)
     val num_cols = UInt(mvout_cols_bits.W)
     val _spacer0 = UInt((MVOUT_RS2_ADDR_WIDTH - local_addr_t.getWidth).W)
@@ -192,23 +215,29 @@ object GemminiISA {
   val CONFIG_EX_RS1_CMD_TYPE_WIDTH = 2
   val CONFIG_EX_RS1_DATAFLOW_WIDTH = 1
   val CONFIG_EX_RS1_ACTIVATION_WIDTH = 2
-  val CONFIG_EX_RS1_SPACER0_WIDTH = (7 - 2 - 1 - 2)
+  val CONFIG_EX_RS1_LUT_ENABLE_WIDTH = 1
   val CONFIG_EX_RS1_SET_ONLY_STRIDES_WIDTH = 1
   val CONFIG_EX_RS1_A_TRANSPOSE_WIDTH = 1
   val CONFIG_EX_RS1_B_TRANSPOSE_WIDTH = 1
-  val CONFIG_EX_RS1_SPACER1_WIDTH = (16 - 10)
+  val CONFIG_EX_RS1_INPUT_MX_FORMAT_WIDTH = 2
+  val CONFIG_EX_RS1_WEIGHT_MX_FORMAT_WIDTH = 2
+  val CONFIG_EX_RS1_OUTPUT_MX_FORMAT_WIDTH = 2
   val CONFIG_EX_RS1_A_STRIDE_WIDTH = 16
   val CONFIG_EX_RS1_ACC_SCALE_WIDTH = 32
 
   class ConfigExRs1(acc_scale_bits: Int) extends Bundle {
     val _spacer2 = UInt((CONFIG_EX_RS1_ACC_SCALE_WIDTH - acc_scale_bits).W)
     val acc_scale = UInt(acc_scale_bits.W)
-    val a_stride = UInt(CONFIG_EX_RS1_A_STRIDE_WIDTH.W)
-    val _spacer1 = UInt(CONFIG_EX_RS1_SPACER1_WIDTH.W)
+    val weight_altfmt_diff = UInt(1.W) // bit 31 (stolen from a_stride MSB): weight sub-format XOR activation
+    val a_stride = UInt((CONFIG_EX_RS1_A_STRIDE_WIDTH - 1).W)
+    val output_mx_format = UInt(CONFIG_EX_RS1_OUTPUT_MX_FORMAT_WIDTH.W) // bits [15:14]
+    val weight_mx_format = UInt(CONFIG_EX_RS1_WEIGHT_MX_FORMAT_WIDTH.W) // bits [13:12]
+    val activation_mx_format = UInt(CONFIG_EX_RS1_INPUT_MX_FORMAT_WIDTH.W)   // bits [11:10]
     val b_transpose = UInt(CONFIG_EX_RS1_B_TRANSPOSE_WIDTH.W)
     val a_transpose = UInt(CONFIG_EX_RS1_A_TRANSPOSE_WIDTH.W)
     val set_only_strides = UInt(CONFIG_EX_RS1_SET_ONLY_STRIDES_WIDTH.W)
-    val _spacer0 = UInt(CONFIG_EX_RS1_SPACER0_WIDTH.W)
+    val mx_fp8_altfmt = UInt(1.W)   // bit 6: LUT-format slot uses the ALT sub-format (E5M2 vs FP6)
+    val uselut = UInt(CONFIG_EX_RS1_LUT_ENABLE_WIDTH.W)
     val activation = UInt(CONFIG_EX_RS1_ACTIVATION_WIDTH.W)
     val dataflow = UInt(CONFIG_EX_RS1_DATAFLOW_WIDTH.W)
     val cmd_type = UInt(CONFIG_EX_RS1_CMD_TYPE_WIDTH.W)

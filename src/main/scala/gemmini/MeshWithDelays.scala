@@ -33,11 +33,13 @@ class MeshWithDelays[T <: Data: Arithmetic, U <: TagQueueTag with Data]
   (val inputType: T,  val weightType: T, val outputType: T, accType: T,
    tagType: U, df: Dataflow.Value, tree_reduction: Boolean, tile_latency: Int, output_delay: Int,
    tileRows: Int, tileColumns: Int, meshRows: Int, meshColumns: Int,
-   leftBanks: Int, upBanks: Int, outBanks: Int = 1, n_simultaneous_matmuls: Int = -1)
+   leftBanks: Int, upBanks: Int, meshProdPrecisionList : Seq[T],
+   meshAccPrecisionList : Seq[T], use_mx_scaling: Boolean = false, outBanks: Int = 1, n_simultaneous_matmuls: Int = -1,
+   e4m3QuadThroughput: Boolean = false, has_transposer: Boolean = true, clock_gating: Boolean = true)
   extends Module {
 
   val A_TYPE = Vec(meshRows, Vec(tileRows, inputType))
-  val B_TYPE = Vec(meshColumns, Vec(tileColumns, weightType)) // TODO should this be weightType, inputType, or something like max(inputType, weightType)?
+  val B_TYPE = Vec(meshColumns, Vec(tileColumns, if (use_mx_scaling) outputType else weightType)) // TODO should this be weightType, inputType, or something like max(inputType, weightType)?
   val C_TYPE = Vec(meshColumns, Vec(tileColumns, outputType)) 
   val D_TYPE = Vec(meshColumns, Vec(tileColumns, weightType)) // TODO should this be weightType, inputType, or something like max(inputType, weightType)?
   val S_TYPE = Vec(meshColumns, Vec(tileColumns, new PEControl(accType)))
@@ -67,6 +69,31 @@ class MeshWithDelays[T <: Data: Arithmetic, U <: TagQueueTag with Data]
     val tags_in_progress = Output(Vec(tagqlen, tagType))
   })
 
+  // clock_gating: the skew/control/output chains share one enable (pipe_en), low only when no request is held and no
+  // valid is in flight; valid chains are never gated. Unbanked skew only.
+  val gate_chains = clock_gating && leftBanks == 1 && upBanks == 1 && outBanks == 1
+  val pipe_en = Wire(Bool())
+  val any_valid = Wire(Bool())
+  // the valid chains: same structure as shifted(), ungated, with every stage register returned for the enable
+  def shiftedValid(x: Vec[Vec[Bool]], banks: Int, reverse: Boolean = false): (Seq[Vec[Bool]], Bool) = {
+    assert(x.size % banks == 0, "cannot bank without clean divisors")
+    val banked_len = x.size / banks
+    val banked_x = x.grouped(banked_len).toSeq
+    val indexes = if (reverse) banked_x.indices.reverse else banked_x.indices
+    val stages = scala.collection.mutable.ArrayBuffer[Bool]()
+    val out = (banked_x zip indexes).flatMap { case (bx, i) =>
+      val bxVec = VecInit(bx)
+      val sram_shift = i * banked_len * (tile_latency+1)
+      val SRAMShifted = Shifter(bxVec, sram_shift, true.B, true)
+      val idx = if (reverse) SRAMShifted.indices.reverse else SRAMShifted.indices
+      (SRAMShifted zip idx).map { case (srs, j) =>
+        (0 until j*(tile_latency+1)).foldLeft(srs) { (prev, _) =>
+          val r = Reg(chiselTypeOf(prev)); r := prev; stages ++= r; r
+        }
+      }
+    }
+    (out, if (stages.isEmpty) false.B else stages.reduce(_ || _))
+  }
   def shifted[T <: Data](x: Vec[Vec[T]], banks: Int, reverse: Boolean = false): Seq[Vec[T]] = {
     assert(x.size % banks == 0, "cannot bank without clean divisors")
 
@@ -83,7 +110,7 @@ class MeshWithDelays[T <: Data: Arithmetic, U <: TagQueueTag with Data]
 
       val indexes = if (reverse) SRAMShifted.indices.reverse else SRAMShifted.indices
       val RegShifted = (SRAMShifted zip indexes).map { case (srs, j) =>
-        ShiftRegister(srs, j*(tile_latency+1))
+        if (gate_chains) ShiftRegister(srs, j*(tile_latency+1), pipe_en) else ShiftRegister(srs, j*(tile_latency+1))
       }
 
       RegShifted
@@ -148,23 +175,36 @@ class MeshWithDelays[T <: Data: Arithmetic, U <: TagQueueTag with Data]
 
   val pause = !req.valid || !input_next_row_into_spatial_array
 
-  // Transposer
-  val a_is_from_transposer = Mux(req.bits.pe_control.dataflow === Dataflow.OS.id.U, !req.bits.a_transpose, req.bits.a_transpose)
-  val b_is_from_transposer = req.bits.pe_control.dataflow === Dataflow.OS.id.U && req.bits.bd_transpose
-  val d_is_from_transposer = req.bits.pe_control.dataflow === Dataflow.WS.id.U && req.bits.bd_transpose
-  val transposer = Module(new AlwaysOutTransposer(block_size, inputType))
+  pipe_en := (if (gate_chains) (req.valid || io.req.valid || any_valid) else true.B)
 
-  transposer.io.inRow.valid := !pause && (a_is_from_transposer || b_is_from_transposer || d_is_from_transposer)
-  transposer.io.inRow.bits := MuxCase(VecInit(a_buf.flatten), Seq(
-    b_is_from_transposer -> VecInit(b_buf.flatten),
-    d_is_from_transposer -> VecInit(d_buf.flatten.reverse),
-  ))
+  // Transposer (has_transposer = false: none built, operands bypass)
+  val a_is_from_transposer = has_transposer.B &&
+    Mux(req.bits.pe_control.dataflow === Dataflow.OS.id.U, !req.bits.a_transpose, req.bits.a_transpose)
+  val b_is_from_transposer = has_transposer.B && req.bits.pe_control.dataflow === Dataflow.OS.id.U && req.bits.bd_transpose
+  val d_is_from_transposer = has_transposer.B && req.bits.pe_control.dataflow === Dataflow.WS.id.U && req.bits.bd_transpose
 
-  transposer.io.outCol.ready := true.B
-  val transposer_out = VecInit(transposer.io.outCol.bits.grouped(tileRows).map(t => VecInit(t)).toSeq)
+  // TODO: Improve this function to actually reduce the size of MXFormats
+  def toInput(x: Data): T = {
+    // pad so a narrower operand (asymmetric weightType < inputType) still fills inputType width
+    val u = x.asUInt.pad(inputType.getWidth)
+    u(inputType.getWidth - 1, 0).asTypeOf(inputType)
+  }
+
+  val transposer_out = if (has_transposer) {
+    val transposer = Module(new AlwaysOutTransposer(block_size, inputType))
+    transposer.io.inRow.valid := !pause && (a_is_from_transposer || b_is_from_transposer || d_is_from_transposer)
+    transposer.io.inRow.bits := MuxCase(VecInit(a_buf.flatten), Seq(
+      b_is_from_transposer -> VecInit(b_buf.flatten.map(toInput)),
+      d_is_from_transposer -> VecInit(d_buf.flatten.reverse.map(toInput)),
+    ))
+    transposer.io.outCol.ready := true.B
+    VecInit(transposer.io.outCol.bits.grouped(tileRows).map(t => VecInit(t)).toSeq)
+  } else {
+    0.U.asTypeOf(Vec(block_size / tileRows, Vec(tileRows, inputType)))
+  }
 
   // Wire up mesh's IO to this module's IO
-  val mesh = Module(new Mesh(inputType, weightType, outputType, accType, df, tree_reduction, tile_latency, max_simultaneous_matmuls, output_delay, tileRows, tileColumns, meshRows, meshColumns))
+  val mesh = Module(new Mesh(inputType, weightType, outputType, accType, df, tree_reduction, tile_latency, max_simultaneous_matmuls, output_delay, tileRows, tileColumns, meshRows, meshColumns, meshProdPrecisionList, meshAccPrecisionList, use_mx_scaling, e4m3QuadThroughput))
 
   // TODO wire only to *_buf here, instead of io.*.bits
   val a_shifter_in = WireInit(Mux(a_is_from_transposer, transposer_out.asTypeOf(A_TYPE), a_buf))
@@ -176,17 +216,22 @@ class MeshWithDelays[T <: Data: Arithmetic, U <: TagQueueTag with Data]
   mesh.io.in_b := shifted(b_shifter_in, upBanks)
   mesh.io.in_d := shifted(d_shifter_in, upBanks)
 
+
+  def ctrlShift[T <: Data](x: T, n: Int): T = if (gate_chains) ShiftRegister(x, n, pipe_en) else ShiftRegister(x, n)
   mesh.io.in_control.zipWithIndex.foreach { case (ss, i) =>
-    ss.foreach(_.dataflow := ShiftRegister(req.bits.pe_control.dataflow, i * (tile_latency + 1)))
-    ss.foreach(_.propagate := ShiftRegister(in_prop, i * (tile_latency + 1)))
+    ss.foreach(_.dataflow := ctrlShift(req.bits.pe_control.dataflow, i * (tile_latency + 1)))
+    ss.foreach(_.propagate := ctrlShift(in_prop, i * (tile_latency + 1)))
+    ss.foreach(_.mx := ctrlShift(req.bits.pe_control.mx, i * (tile_latency + 1)))
   }
   val result_shift = RegNext(req.bits.pe_control.shift) // TODO will this arrive at the right time if memory isn't pipelined?
   mesh.io.in_control.zipWithIndex.foreach { case (ctrl, i) =>
-    ctrl.foreach(_.shift := ShiftRegister(result_shift, i * (tile_latency + 1)))
+    ctrl.foreach(_.shift := ctrlShift(result_shift, i * (tile_latency + 1)))
   }
+  mesh.io.pipe_en := pipe_en
 
   val not_paused_vec = VecInit(Seq.fill(meshColumns)(VecInit(Seq.fill(tileColumns)(!pause))))
-  mesh.io.in_valid := shifted(not_paused_vec, upBanks)
+  val (in_valid_sh, in_valid_any) = shiftedValid(not_paused_vec, upBanks)
+  mesh.io.in_valid := in_valid_sh
 
   val matmul_id_vec = VecInit(Seq.fill(meshColumns)(VecInit(Seq.fill(tileColumns)(matmul_id))))
   mesh.io.in_id := shifted(matmul_id_vec, upBanks)
@@ -196,9 +241,16 @@ class MeshWithDelays[T <: Data: Arithmetic, U <: TagQueueTag with Data]
 
   // We want to output C when we're output-stationary, but B when we're weight-stationary
   // TODO these would actually overlap when we switch from output-stationary to weight-stationary
-  io.resp.bits.data := shifted(Mux(mesh.io.out_control(0)(0).dataflow === Dataflow.OS.id.U, mesh.io.out_c, mesh.io.out_b), outBanks, true)
-
-  io.resp.valid := shifted(mesh.io.out_valid, outBanks, reverse = true)(0)(0)
+  if (df == Dataflow.BOTH) {
+    io.resp.bits.data := shifted(Mux(mesh.io.out_control(0)(0).dataflow === Dataflow.OS.id.U, mesh.io.out_c, mesh.io.out_b), outBanks, true)
+  } else if (df == Dataflow.WS) {
+    io.resp.bits.data := shifted(mesh.io.out_b, outBanks, true)
+  } else {
+    io.resp.bits.data := shifted(mesh.io.out_c, outBanks, true)
+  }
+  val (out_valid_sh, out_valid_any) = shiftedValid(mesh.io.out_valid, outBanks, reverse = true)
+  io.resp.valid := out_valid_sh(0)(0)
+  any_valid := in_valid_any || mesh.io.valid_in_flight || out_valid_any
 
   val out_last = shifted(mesh.io.out_last, outBanks, reverse = true)(0)(0)
   io.resp.bits.last := out_last

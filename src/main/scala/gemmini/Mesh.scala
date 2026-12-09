@@ -4,6 +4,7 @@ package gemmini
 import chisel3._
 import chisel3.util._
 import chisel3.experimental._
+import mxgen.{MxTypeBundle, requiredPEMode}
 
 /**
   * A Grid is a 2D array of Tile modules with registers in between each tile and
@@ -18,16 +19,26 @@ class Mesh[T <: Data : Arithmetic](inputType: T, weightType: T, outputType: T, a
                                    df: Dataflow.Value, tree_reduction: Boolean, tile_latency: Int,
                                    max_simultaneous_matmuls: Int, output_delay: Int,
                                    val tileRows: Int, val tileColumns: Int,
-                                   val meshRows: Int, val meshColumns: Int) extends Module {
+                                   val meshRows: Int, val meshColumns: Int,
+                                   meshProdPrecisionList : Seq[T],
+                                   meshAccPrecisionList : Seq[T],
+                                   use_mx_scaling: Boolean = false,
+                                   e4m3QuadThroughput: Boolean = false) extends Module {
+
   val io = IO(new Bundle {
+    // enable for the output-delay data and id / last chains: low only while no valid is anywhere in the pipeline
+    val pipe_en = Input(Bool())
+    // OR of every valid register inside the mesh (tile valid chains and output-delay valid stages) and every tile's
+    // in_valid / out_valid: the wrapper's enable source. The valid chains themselves are never gated.
+    val valid_in_flight = Output(Bool())
     val in_a = Input(Vec(meshRows, Vec(tileRows, inputType)))
-    val in_b = Input(Vec(meshColumns, Vec(tileColumns, weightType)))
+    val in_b = Input(Vec(meshColumns, Vec(tileColumns, if (use_mx_scaling) outputType else weightType)))
     val in_d = Input(Vec(meshColumns, Vec(tileColumns, weightType))) // TODO should this be weightType, inputType, or something like max(inputType, weightType)?
     val in_control = Input(Vec(meshColumns, Vec(tileColumns, new PEControl(accType))))
     val in_id = Input(Vec(meshColumns, Vec(tileColumns, UInt(log2Up(max_simultaneous_matmuls).W)))) // The unique id of this particular matmul
     val in_last = Input(Vec(meshColumns, Vec(tileColumns, Bool())))
     val out_b = Output(Vec(meshColumns, Vec(tileColumns, outputType)))
-    val out_c = Output(Vec(meshColumns, Vec(tileColumns, outputType)))
+    val out_c = Output(Vec(meshColumns, Vec(tileColumns, if (!use_mx_scaling || df == Dataflow.BOTH || df == Dataflow.OS) outputType else weightType)))
     val in_valid = Input(Vec(meshColumns, Vec(tileColumns, Bool())))
     val out_valid = Output(Vec(meshColumns, Vec(tileColumns, Bool())))
     val out_control = Output(Vec(meshColumns, Vec(tileColumns, new PEControl(accType))))
@@ -35,40 +46,92 @@ class Mesh[T <: Data : Arithmetic](inputType: T, weightType: T, outputType: T, a
     val out_last = Output(Vec(meshColumns, Vec(tileColumns, Bool())))
   })
 
+  private val ev = implicitly[Arithmetic[T]]
+  import ev._
+
   // mesh(r)(c) => Tile at row r, column c
-  val mesh: Seq[Seq[Tile[T]]] = Seq.fill(meshRows, meshColumns)(Module(new Tile(inputType, weightType, outputType, accType, df, tree_reduction, max_simultaneous_matmuls, tileRows, tileColumns)))
+  val mesh: Seq[Seq[Tile[T]]] = Seq.tabulate(meshRows, meshColumns) { (r, c) =>
+    Module(new Tile(inputType, weightType, if (use_mx_scaling) meshAccPrecisionList(r) else outputType, accType, df, tree_reduction, max_simultaneous_matmuls, tileRows, tileColumns, meshProdPrecisionList(r), meshAccPrecisionList(r),
+      wide_prop = !use_mx_scaling))
+    }
   val meshT = mesh.transpose
 
+  val validStages = scala.collection.mutable.ArrayBuffer[Bool]()
+  def shiftValid(x: Vec[Bool], n: Int): Vec[Bool] =
+    (0 until n).foldLeft(x) { (prev, _) => val r = Reg(chiselTypeOf(prev)); r := prev; validStages ++= r; r }
   def pipe[T <: Data](valid: Bool, t: T, latency: Int): T = {
     // The default "Pipe" function apparently resets the valid signals to false.B. We would like to avoid using global
     // signals in the Mesh, so over here, we make it clear that the reset signal will never be asserted
     chisel3.withReset(false.B) { Pipe(valid, t, latency).bits }
   }
 
+  // Format code -> (exp,sig,bits), altfmt selects the sub-format:
+  //   fp8 (0): E4M3(4,4) / E5M2(5,3), 8b;  fp6 (1): E3M2(3,3) / E2M3(2,4), 6b;  fp4 (2): E2M1(2,2), 4b
+  def mxExp(fmt: UInt, altfmt: Bool): UInt = Mux(fmt === 2.U, 2.U,
+    Mux(fmt === 1.U, Mux(altfmt, 2.U, 3.U), Mux(altfmt, 5.U, 4.U)))
+  def mxSig(fmt: UInt, altfmt: Bool): UInt = Mux(fmt === 2.U, 2.U,
+    Mux(fmt === 1.U, Mux(altfmt, 4.U, 3.U), Mux(altfmt, 3.U, 4.U)))
+  def mxSize(fmt: UInt): UInt = Mux(fmt === 2.U, 4.U, Mux(fmt === 1.U, 6.U, 8.U))
+
+  // Lane enables of the edge pipes, decoded per tile from the mode on the control entering that tile (it reaches
+  // the tile's pipe stage together with the data), so tiles of different modes can be in flight.
+  private val hasQuadSingle = (inputType, weightType) match { case (a: MxFloat, w: MxFloat) => MxFloat.peConfig(a, w).hasQuadSingle; case _ => false }
+  def laneMode(m: MxMode) = {
+    val tA = Wire(new MxTypeBundle); tA.exp := mxExp(m.act_fmt, m.act_alt); tA.sig := mxSig(m.act_fmt, m.act_alt)
+    val tW = Wire(new MxTypeBundle); tW.exp := mxExp(m.wgt_fmt, m.wgt_alt); tW.sig := mxSig(m.wgt_fmt, m.wgt_alt)
+    // Quad build promotes a sig4 operand to a quad mode only when that operand's lane holds 2 elements.
+    (requiredPEMode(tA, tW, if (e4m3QuadThroughput) m.act_quad else false.B, if (e4m3QuadThroughput) m.wgt_quad else false.B,
+      hasQuadSingle), mxSize(m.act_fmt), mxSize(m.wgt_fmt))
+  }
+  // control entering tile (r, c): the mesh input for row 0, else the tile above's output
+  def ctrlIn(r: Int, c: Int): MxMode = if (r == 0) io.in_control(c)(0).mx else mesh(r - 1)(c).io.out_control(0).mx
+
   // Chain tile_a_out -> tile_a_in (pipeline a across each row)
   // TODO clock-gate A signals with in_garbage
   for (r <- 0 until meshRows) {
-    mesh(r).foldLeft(io.in_a(r)) {
-      case (in_a, tile) =>
-        tile.io.in_a := ShiftRegister(in_a, tile_latency+1)
+    mesh(r).zipWithIndex.foldLeft(io.in_a(r)) {
+      case (in_a, (tile, c)) =>
+        tile.io.in_a := (if (use_mx_scaling) {
+          val (mode, typeA_size, _) = laneMode(ctrlIn(r, c))
+          VecInit(in_a.map(a => VecInit(a.asTypeOf(Vec(inputType.getWidth, Bool())).zipWithIndex.map { case (e, i) =>
+            pipe(Mux(mode.actInputs === 1.U, i.U < typeA_size, (i % (a.getWidth / 2)).U < typeA_size), e, tile_latency+1)
+          }).asTypeOf(inputType)))
+        } else {
+          ShiftRegister(in_a, tile_latency+1)
+        })
         tile.io.out_a
     }
   }
 
   // Chain tile_out_b -> tile_b_in (pipeline b across each column)
   for (c <- 0 until meshColumns) {
-    meshT(c).foldLeft((io.in_b(c), io.in_valid(c))) {
-      case ((in_b, valid), tile) =>
-        tile.io.in_b := pipe(valid.head, in_b, tile_latency+1)
-        (tile.io.out_b, tile.io.out_valid)
+    meshT(c).foldLeft((io.in_b(c), io.in_valid(c), 0)) {
+      case ((in_b, valid, r_idx), tile) =>
+        tile.io.in_b := (if (use_mx_scaling) {
+          val (mode, _, _) = laneMode(ctrlIn(r_idx, c))
+          val resized = in_b.map(_.withWidthOf(meshAccPrecisionList(r_idx)))
+          VecInit(resized.map(b => VecInit(b.asTypeOf(Vec(4, UInt((b.getWidth / 4).W))).zipWithIndex.map { case (e, i) =>
+            pipe(valid.head && (i.U < mode.numOutputs), e, tile_latency+1)
+          }).asTypeOf(outputType)))
+        } else {
+          pipe(valid.head, in_b, tile_latency+1)
+        })
+        (tile.io.out_b, tile.io.out_valid, r_idx + 1)
     }
   }
 
   // Chain tile_out -> tile_propag (pipeline output across each column)
   for (c <- 0 until meshColumns) {
-    meshT(c).foldLeft((io.in_d(c), io.in_valid(c))) {
-      case ((in_propag, valid), tile) =>
-        tile.io.in_d := pipe(valid.head, in_propag, tile_latency+1)
+    meshT(c).zipWithIndex.foldLeft((io.in_d(c), io.in_valid(c))) {
+      case ((in_propag, valid), (tile, r)) =>
+        tile.io.in_d := (if (use_mx_scaling) {
+          val (mode, _, typeW_size) = laneMode(ctrlIn(r, c))
+          VecInit(in_propag.map(w => VecInit(w.asTypeOf(Vec(weightType.getWidth, Bool())).zipWithIndex.map { case (e, i) =>
+            pipe(valid.head && Mux(mode.weiInputs === 1.U, i.U < typeW_size, (i % (w.getWidth / 2)).U < typeW_size), e, tile_latency+1)
+          }).asTypeOf(weightType)))
+        } else {
+          pipe(valid.head, in_propag, tile_latency+1)
+        })
         (tile.io.out_c, tile.io.out_valid)
     }
   }
@@ -82,6 +145,7 @@ class Mesh[T <: Data : Arithmetic](inputType: T, weightType: T, outputType: T, a
           tile_ctrl.shift := pipe(v, ctrl.shift, tile_latency+1)
           tile_ctrl.dataflow := pipe(v, ctrl.dataflow, tile_latency+1)
           tile_ctrl.propagate := pipe(v, ctrl.propagate, tile_latency+1)
+          tile_ctrl.mx := pipe(v, ctrl.mx, tile_latency+1)
         }
         (tile.io.out_control, tile.io.out_valid)
     }
@@ -91,7 +155,7 @@ class Mesh[T <: Data : Arithmetic](inputType: T, weightType: T, outputType: T, a
   for (c <- 0 until meshColumns) {
     meshT(c).foldLeft(io.in_valid(c)) {
       case (in_v, tile) =>
-        tile.io.in_valid := ShiftRegister(in_v, tile_latency+1)
+        tile.io.in_valid := shiftValid(in_v, tile_latency+1)
         tile.io.out_valid
     }
   }
@@ -100,7 +164,7 @@ class Mesh[T <: Data : Arithmetic](inputType: T, weightType: T, outputType: T, a
   for (c <- 0 until meshColumns) {
     meshT(c).foldLeft(io.in_id(c)) {
       case (in_id, tile) =>
-        tile.io.in_id := ShiftRegister(in_id, tile_latency+1)
+        tile.io.in_id := ShiftRegister(in_id, tile_latency+1, io.pipe_en)
         tile.io.out_id
     }
   }
@@ -109,7 +173,7 @@ class Mesh[T <: Data : Arithmetic](inputType: T, weightType: T, outputType: T, a
   for (c <- 0 until meshColumns) {
     meshT(c).foldLeft(io.in_last(c)) {
       case (in_last, tile) =>
-        tile.io.in_last := ShiftRegister(in_last, tile_latency+1)
+        tile.io.in_last := ShiftRegister(in_last, tile_latency+1, io.pipe_en)
         tile.io.out_last
     }
   }
@@ -119,11 +183,12 @@ class Mesh[T <: Data : Arithmetic](inputType: T, weightType: T, outputType: T, a
   for (((((((b, c), v), ctrl), id), last), tile) <- io.out_b zip io.out_c zip io.out_valid zip io.out_control zip io.out_id zip io.out_last zip mesh.last) {
     // TODO we pipelined this to make physical design easier. Consider removing these if possible
     // TODO shouldn't we clock-gate these signals with "garbage" as well?
-    b := ShiftRegister(tile.io.out_b, output_delay)
-    c := ShiftRegister(tile.io.out_c, output_delay)
-    v := ShiftRegister(tile.io.out_valid, output_delay)
-    ctrl := ShiftRegister(tile.io.out_control, output_delay)
-    id := ShiftRegister(tile.io.out_id, output_delay)
-    last := ShiftRegister(tile.io.out_last, output_delay)
+    b := ShiftRegister(tile.io.out_b, output_delay, io.pipe_en)
+    c := ShiftRegister(tile.io.out_c, output_delay, io.pipe_en)
+    v := shiftValid(tile.io.out_valid, output_delay)
+    ctrl := ShiftRegister(tile.io.out_control, output_delay, io.pipe_en)
+    id := ShiftRegister(tile.io.out_id, output_delay, io.pipe_en)
+    last := ShiftRegister(tile.io.out_last, output_delay, io.pipe_en)
   }
+  io.valid_in_flight := (validStages.toSeq ++ mesh.flatten.flatMap(t => t.io.in_valid ++ t.io.out_valid)).reduce(_ || _)
 }

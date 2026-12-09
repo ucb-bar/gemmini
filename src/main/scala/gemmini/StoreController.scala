@@ -16,7 +16,7 @@ class StoreController[T <: Data : Arithmetic, U <: Data, V <: Data](config: Gemm
   import config._
 
   val io = IO(new Bundle {
-    val cmd = Flipped(Decoupled(new GemminiCmd(reservation_station_entries)))
+    val cmd = Flipped(Decoupled(new GemminiCmd(reservation_station_entries, config.use_mx_scaling)))
 
     val dma = new ScratchpadWriteMemIO(local_addr_t, accType.getWidth, acc_scale_t_bits)
 
@@ -25,6 +25,17 @@ class StoreController[T <: Data : Arithmetic, U <: Data, V <: Data](config: Gemm
     val busy = Output(Bool())
 
     val counter = new CounterEventIO()
+
+    val enable_wide_spad_write = Input(Bool())
+
+    val loop_bound_j = Input(UInt(9.W))
+
+    val activation_mx_type = Input(UInt(2.W))
+    val mx_multi_elem = Input(Bool())   // WEIGHT (output-column) throughput
+    val mx_multi_elem_act = Input(Bool())   // ACTIVATION (output-row) throughput
+    val output_mx_type = Input(UInt(2.W))
+    val acc_row_pair = Input(Bool())   // single x quad on the shared layout: an acc row holds 2 C rows -> 2x DRAM stride
+    val shared_acc = Input(Bool())   // single x single on the shared layout: acc-source stores read quad tiles
   })
 
   // val waiting_for_command :: waiting_for_dma_req_ready :: sending_rows :: Nil = Enum(3)
@@ -40,7 +51,7 @@ class StoreController[T <: Data : Arithmetic, U <: Data, V <: Data](config: Gemm
   val block_rows = meshRows * tileRows
   val block_stride = block_rows.U
   val block_cols = meshColumns * tileColumns
-  val max_blocks = (dma_maxbytes / (block_cols * inputType.getWidth / 8)) max 1
+  val max_blocks = (dma_maxbytes / (block_cols * weightStorageType.getWidth / 8)) max 1
 
   val activation = RegInit(0.U(Activation.bitwidth.W)) // TODO magic number
   val igelu_qb = RegInit(0.U.asTypeOf(accType))
@@ -91,8 +102,27 @@ class StoreController[T <: Data : Arithmetic, U <: Data, V <: Data](config: Gemm
   val mvout_rs2 = cmd.bits.cmd.rs2.asTypeOf(new MvoutRs2(mvout_rows_bits, mvout_cols_bits, local_addr_t))
   val localaddr = mvout_rs2.local_addr
   val cols = mvout_rs2.num_cols
-  val rows = mvout_rs2.num_rows
-  val blocks = (cols / block_cols.U(cols.getWidth.W)) + (cols % block_cols.U =/= 0.U)
+  // shared-layout single x quad acc source: num_rows counts C rows (2 per acc row; odd -> last acc row's 2nd row skipped)
+  // shared-layout overrides apply only to acc-source stores (spad-source mvouts keep the live mode)
+  val st_shared = Mux(cmd.bits.from_matmul_fsm, cmd.bits.mxMode.shared, io.shared_acc)   // loop stores: their own loop's
+  val shared_src = st_shared && localaddr.is_acc_addr
+  // the store's own mode tag: weight quad -> 2 cols/lane, act quad -> 2 rows/lane; act-quad x wei-single stores as
+  // quad x quad over col-tile pairs, single x quad over row-tile pairs
+  val qw = MxCmdMode.quad(cmd.bits.mxMode.wgt)
+  val qa = MxCmdMode.quad(cmd.bits.mxMode.act)
+  val t_pair = qa && !qw
+  val t_ipair = qw && !qa
+  val multi = qw || t_pair || shared_src
+  val multi_act = qa || t_ipair || shared_src
+  val loop_bound_j = Mux(shared_src, io.loop_bound_j >> 1, io.loop_bound_j)
+  val pair_rows = (t_ipair || st_shared) && localaddr.is_acc_addr
+  val rows = Mux(pair_rows, (mvout_rs2.num_rows +& 1.U) >> 1, mvout_rs2.num_rows)
+  val odd_tail = pair_rows && mvout_rs2.num_rows(0)
+  // MX acc source: one wide read = one physical acc row of MxGeom.R entries (block-stepping would re-read it)
+  val eff_block_cols = if (use_mx_scaling)
+                         Mux(localaddr.is_acc_addr, MxGeom(block_rows).R.U(cols.getWidth.W), block_cols.U(cols.getWidth.W))
+                       else block_cols.U(cols.getWidth.W)
+  val blocks = (cols / eff_block_cols) + (cols % eff_block_cols =/= 0.U)
 
   val config_mvout_rs1 = cmd.bits.cmd.rs1.asTypeOf(new ConfigMvoutRs1)
   val config_mvout_rs2 = cmd.bits.cmd.rs2.asTypeOf(new ConfigMvoutRs2(acc_scale_t_bits, 32))
@@ -110,8 +140,8 @@ class StoreController[T <: Data : Arithmetic, U <: Data, V <: Data](config: Gemm
   val config_upad = config_mvout_rs1.upad
   val config_lpad = config_mvout_rs1.lpad
 
-  val config_norm_rs1 = cmd.bits.cmd.rs1.asTypeOf(new ConfigNormRs1(accType.getWidth))
-  val config_norm_rs2 = cmd.bits.cmd.rs2.asTypeOf(new ConfigNormRs2(accType.getWidth))
+  val config_norm_rs1 = cmd.bits.cmd.rs1.asTypeOf(new ConfigNormRs1(accType.getWidth min 32))
+  val config_norm_rs2 = cmd.bits.cmd.rs2.asTypeOf(new ConfigNormRs2(accType.getWidth min 32))
   val config_stats_id = config_norm_rs1.norm_stats_id
   val config_activation_msb = config_norm_rs1.act_msb
   val config_set_stats_id_only = config_norm_rs1.set_stats_id_only
@@ -124,9 +154,34 @@ class StoreController[T <: Data : Arithmetic, U <: Data, V <: Data](config: Gemm
 
   val mstatus = cmd.bits.cmd.status
 
-  val current_vaddr = vaddr + row_counter * stride
   val current_localaddr = WireInit(localaddr + (block_counter * block_stride + row_counter))
-  val current_dst_spad_addr = dst_spad_addr.asUInt + row_counter * dst_spad_stride
+  // MX builds widen the spad-to-spad mvout stride by output format; non-MX keeps unit stride.
+  val mx_stride = if (config.use_mx_scaling) {
+    // Gated tiled requant->spad (FP8) carries the intra-tile row in the beat term, so per-row stride is 1.
+    Mux(mvout_rs2.reuse_tiled, 1.U,
+      Mux(io.enable_wide_spad_write && !multi, loop_bound_j * 2.U,
+        // act-quad packs 2 output rows per acc row (stride *8); act-single (mode6/7) = 1 output row -> *4.
+        Mux(io.enable_wide_spad_write, loop_bound_j * Mux(multi_act, 8.U, 4.U),
+          Mux(!io.enable_wide_spad_write && !multi, loop_bound_j,
+            Mux(!io.enable_wide_spad_write && multi, loop_bound_j * 2.U,
+              1.U
+            )
+          )
+        )
+      ))
+  } else {
+    1.U
+  }
+  val row_stride = Mux(pair_rows, stride << 1, stride)
+  val current_vaddr = vaddr + row_counter * row_stride
+  // stride bit 31: absolute row step from the loop's store unit (MX), not scaled by the live mx_stride
+  val dst_stride_abs = dst_spad_stride(31)
+  val dst_row_step = if (config.use_mx_scaling) Mux(dst_stride_abs, dst_spad_stride(30, 0), dst_spad_stride * mx_stride)
+                     else if (acc_store_to_spad) Mux(dst_stride_abs, 1.U, dst_spad_stride)
+                     else dst_spad_stride
+  // non-MX: each DIM-col block of the stored rows is one spad tile of block_rows rows (MX packs blocks into its rows)
+  val dst_block_offset = if (config.use_mx_scaling || !acc_store_to_spad) 0.U else block_counter * block_rows.U * dst_row_step
+  val current_dst_spad_addr = dst_spad_addr.asUInt + row_counter * dst_row_step + dst_block_offset
 
   val pool_row_addr = localaddr + (orow * pool_ocols +& ocol)
   when (orow_is_negative || ocol_is_negative || orow >= pool_orows || ocol >= pool_ocols) {
@@ -178,12 +233,21 @@ class StoreController[T <: Data : Arithmetic, U <: Data, V <: Data](config: Gemm
   io.dma.req.bits.acc_norm_stats_id := norm_stats_id
   io.dma.req.bits.acc_scale := acc_scale.asTypeOf(io.dma.req.bits.acc_scale)
 
-  io.dma.req.bits.len := Mux(block_counter === blocks - 1.U, ((cols - 1.U) % block_cols.U) + 1.U, block_cols.U)
+  io.dma.req.bits.len := Mux(block_counter === blocks - 1.U, ((cols - 1.U) % eff_block_cols) + 1.U, eff_block_cols)
   io.dma.req.bits.block := block_counter
   io.dma.req.bits.status := mstatus
   io.dma.req.bits.pool_en := pooling_is_enabled && (wrow_counter =/= 0.U || wcol_counter =/= 0.U)
   io.dma.req.bits.store_en := Mux(pooling_is_enabled, wrow_counter === pool_size - 1.U && wcol_counter === pool_size - 1.U,
     block_counter === blocks - 1.U)
+  io.dma.req.bits.chunk_id := mvout_rs2.mx_chunk_id
+  io.dma.req.bits.reuse_tiled := mvout_rs2.reuse_tiled
+  io.dma.req.bits.max_j := loop_bound_j
+  io.dma.req.bits.activation_mx_type := io.activation_mx_type
+  io.dma.req.bits.mx_multi_elem := multi
+  io.dma.req.bits.mx_multi_elem_act := multi_act
+  io.dma.req.bits.output_mx_type := io.output_mx_type
+  io.dma.req.bits.skip_second := odd_tail && row_counter === rows - 1.U
+  io.dma.req.bits.half_pitch := Mux(dst_is_spad, dst_row_step >> 1, row_stride >> 1)
 
   // Command tracker IO
   cmd_tracker.io.alloc.valid := control_state === waiting_for_command && cmd.valid && DoStore

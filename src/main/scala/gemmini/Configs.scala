@@ -24,6 +24,10 @@ object GemminiConfigs {
     weightType = SInt(8.W),
     accType = SInt(32.W),
 
+    inputStorageType = SInt(8.W),
+    weightStorageType = SInt(8.W),
+    accStorageType = SInt(32.W),
+
     spatialArrayInputType = SInt(8.W),
     spatialArrayWeightType = SInt(8.W),
     spatialArrayOutputType = SInt(20.W),
@@ -170,6 +174,9 @@ object GemminiConfigs {
     inputType = DummySInt(8),
     weightType = DummySInt(8),
     accType = DummySInt(32),
+    inputStorageType = DummySInt(8),
+    weightStorageType = DummySInt(8),
+    accStorageType = DummySInt(32),
     spatialArrayInputType = DummySInt(8),
     spatialArrayWeightType = DummySInt(8),
     spatialArrayOutputType = DummySInt(20),

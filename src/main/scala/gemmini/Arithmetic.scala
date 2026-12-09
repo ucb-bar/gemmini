@@ -3,15 +3,43 @@
 
 package gemmini
 
+import freechips.rocketchip.tile.FType
 import chisel3._
 import chisel3.util._
 import hardfloat._
+import mxgen.{MxConfig, MxFormat, MxTypeBundle, requiredPEMode}
 
 // Bundles that represent the raw bits of custom datatypes
 case class Float(expWidth: Int, sigWidth: Int, isRecoded: Boolean = false) extends Bundle {
   val bits = UInt((expWidth + sigWidth + (if (isRecoded) 1 else 0)).W)
-
   val bias: Int = (1 << (expWidth-1)) - 1
+}
+
+
+// meshConfig, when set, fixes this operand's PE format/mode explicitly instead of inferring it from
+// the exp/sig widths (Scala metadata only, not hardware).
+case class MxFloat(expWidth: Int, sigWidth: Int, count: Int, isRecoded: Boolean = false, pad: Boolean = true,
+                   meshConfig: Option[MxConfig] = None) extends Bundle {
+  val bits = if (pad) {
+    UInt((1<<log2Ceil(count * (expWidth + sigWidth + (if (isRecoded) 1 else 0)))).W)
+  } else {
+    UInt((count * (expWidth + sigWidth + (if (isRecoded) 1 else 0))).W)
+  }
+  val bias: Int = (1 << (expWidth-1)) - 1
+}
+
+object MxFloat {
+  // The PE build for an (act, wei) operand pair: the explicit config if present, else inferred from widths.
+  def peConfig(act: MxFloat, wei: MxFloat): MxConfig = act.meshConfig.orElse(wei.meshConfig).getOrElse {
+    if (act.expWidth >= 5 || wei.expWidth >= 5) MxConfig.mxGemminiE5M2
+    else if (act.sigWidth >= 4 || wei.sigWidth >= 4) MxConfig.mxGemminiAll
+    else MxConfig.mxGemmini
+  }
+
+  // True if the build needs the QuantLut: a natively decoded E3M2/E2M3/E5M2 or an E4M3/E2M3 quad mode (9/10/11).
+  // FP4, E4M3-single and widened E3M2 are fed and requantized as direct codes.
+  def needsQuantLut(cfg: MxConfig): Boolean =
+    !(cfg.actArrayFormats ++ cfg.weiArrayFormats).subsetOf(Set(MxFormat.FP4, MxFormat.FP8_E4M3)) || cfg.hasMode9
 }
 
 case class DummySInt(w: Int) extends Bundle {
@@ -41,12 +69,26 @@ abstract class ArithmeticOps[T <: Data](self: T) {
   def relu: T
   def zero: T
   def minimum: T
+  def mac_mx(m1: T, m2: T, meshFpProductPrecisionList: T, meshFpAccPrecisionList: T, activation_mx_format: UInt, weight_mx_format: UInt, mx_fp8_altfmt: Bool, weight_altfmt: Bool, act_lut_en: Bool, weight_lut_en: Bool): T
 
   // Optional parameters, which only need to be defined if you want to enable various optimizations for transformers
   def divider(denom_t: UInt, options: Int = 0): Option[(DecoupledIO[UInt], DecoupledIO[T])] = None
   def sqrt: Option[(DecoupledIO[UInt], DecoupledIO[T])] = None
   def reciprocal[U <: Data](u: U, options: Int = 0): Option[(DecoupledIO[UInt], DecoupledIO[U])] = None
   def mult_with_reciprocal[U <: Data](reciprocal: U) = self
+}
+
+object MxFType {
+  val H = new FType(5, 11)
+  val S = new FType(8, 24)
+  val D = new FType(11, 53)
+  val BF16 = new FType(8, 8)
+  val E4M3 = new FType(4, 4)
+  val E5M2 = new FType(5, 3)
+  val E3M1 = new FType(3, 2)
+  val E2M3 = new FType(2, 4)
+  val E3M2 = new FType(3, 3)
+  val all = List(H, S, D)
 }
 
 object Arithmetic {
@@ -84,6 +126,10 @@ object Arithmetic {
       override def zero: UInt = 0.U
       override def identity: UInt = 1.U
       override def minimum: UInt = 0.U
+      override def mac_mx(m1: UInt, m2: UInt, fpProductPrecision: UInt, fpAccPrecision: UInt, activation_mx_format: UInt, weight_mx_format: UInt, mx_fp8_altfmt: Bool, weight_altfmt: Bool, act_lut_en: Bool, weight_lut_en: Bool): UInt = {
+        this.mac(m1, m2)
+      }
+
     }
   }
 
@@ -93,6 +139,10 @@ object Arithmetic {
       override def mac(m1: SInt, m2: SInt) = m1 * m2 + self
       override def +(t: SInt) = self + t
       override def -(t: SInt) = self - t
+
+      override def mac_mx(m1: SInt, m2: SInt, fpProductPrecision: SInt, fpAccPrecision: SInt, activation_mx_format: UInt, weight_mx_format: UInt, mx_fp8_altfmt: Bool, weight_altfmt: Bool, act_lut_en: Bool, weight_lut_en: Bool): SInt = {
+        this.mac(m1, m2)
+      }
 
       override def >>(u: UInt) = {
         // The equation we use can be found here: https://riscv.github.io/documents/riscv-v-spec/#_vector_fixed_point_rounding_mode_register_vxrm
@@ -389,6 +439,10 @@ object Arithmetic {
         out
       }
 
+      override def mac_mx(m1: Float, m2: Float, fpProductPrecision: Float, fpAccPrecision: Float, activation_mx_format: UInt, weight_mx_format: UInt, mx_fp8_altfmt: Bool, weight_altfmt: Bool, act_lut_en: Bool, weight_lut_en: Bool): Float = {
+        this.mac(m1, m2)
+      }
+
       override def +(t: Float): Float = {
         require(self.getWidth >= t.getWidth) // This just makes it easier to write the resizing code
 
@@ -531,6 +585,7 @@ object Arithmetic {
     override implicit def cast(self: DummySInt) = new ArithmeticOps(self) {
       override def *(t: DummySInt) = self.dontCare
       override def mac(m1: DummySInt, m2: DummySInt) = self.dontCare
+      override def mac_mx(m1:DummySInt, m2: DummySInt, fpProductPrecision: DummySInt, fpAccPrecision: DummySInt, activation_mx_format: UInt, weight_mx_format: UInt, mx_fp8_altfmt: Bool, weight_altfmt: Bool, act_lut_en: Bool, weight_lut_en: Bool) = self.dontCare
       override def +(t: DummySInt) = self.dontCare
       override def -(t: DummySInt) = self.dontCare
       override def >>(t: UInt) = self.dontCare
@@ -542,5 +597,171 @@ object Arithmetic {
       override def zero = self.dontCare
       override def minimum: DummySInt = self.dontCare
     }
+  }
+
+  implicit object MxFloatArithmetic extends Arithmetic[MxFloat] {
+    override implicit def cast(self: MxFloat): ArithmeticOps[MxFloat] = new ArithmeticOps(self) {
+
+      override def mac_mx(m1: MxFloat, m2: MxFloat, fpProductPrecision: MxFloat, fpAccPrecision: MxFloat, activation_mx_format: UInt, weight_mx_format: UInt, mx_fp8_altfmt: Bool, weight_altfmt: Bool, act_lut_en: Bool, weight_lut_en: Bool): MxFloat = {
+        require(!m1.isRecoded && !m2.isRecoded) // mxFloat inputs must be in standard format
+        // Use the operand's explicit config if present, else infer the build from the operand widths.
+        val peBaseConfig = MxFloat.peConfig(m1, m2)
+        val macConfig = peBaseConfig.copy(
+          inActBusWidth    = m1.bits.getWidth,
+          inWeiBusWidth    = m2.bits.getWidth,
+          productFormat    = MxFormat(fpProductPrecision.expWidth, fpProductPrecision.sigWidth),
+          accFormat        = MxFormat(fpAccPrecision.expWidth, fpAccPrecision.sigWidth),
+          useMxPEAddRecFN  = false,
+        )
+        val macc = Module(new mxgen.MxFpMul(macConfig, lut = false))
+        val result = Wire(MxFloat(macc.cType.exp, macc.cType.sig, 4, true))
+
+        // Format code -> (exp,sig), altfmt selects the sub-format:
+        //   fp8 (0): E4M3(4,4) / E5M2(5,3);  fp6 (1): E3M2(3,3) / E2M3(2,4);  fp4 (2): E2M1(2,2)
+        def mxExp(fmt: UInt, altfmt: Bool): UInt = Mux(fmt === 2.U, 2.U,
+          Mux(fmt === 1.U, Mux(altfmt, 2.U, 3.U), Mux(altfmt, 5.U, 4.U)))
+        def mxSig(fmt: UInt, altfmt: Bool): UInt = Mux(fmt === 2.U, 2.U,
+          Mux(fmt === 1.U, Mux(altfmt, 4.U, 3.U), Mux(altfmt, 3.U, 4.U)))
+        val typeA = Wire(new MxTypeBundle)
+        typeA.exp := mxExp(activation_mx_format, mx_fp8_altfmt)
+        typeA.sig := mxSig(activation_mx_format, mx_fp8_altfmt)
+
+        val typeW = Wire(new MxTypeBundle)
+        typeW.exp := mxExp(weight_mx_format, weight_altfmt)
+        typeW.sig := mxSig(weight_mx_format, weight_altfmt)
+
+        // Per-operand lut_en promotes a sig4 operand to its quad mode (9/10/11) if the build elaborated it.
+        val mode = requiredPEMode(typeA, typeW,
+          if (macConfig.hasMode9) act_lut_en else false.B,
+          if (macConfig.hasMode9) weight_lut_en else false.B, macConfig.hasQuadSingle)
+
+        val rec_c = if (self.isRecoded) self.bits else VecInit(self.bits.asTypeOf(Vec(4, UInt((self.expWidth + self.sigWidth).W))).map(f => recFNFromFN(self.expWidth, self.sigWidth, f))).asUInt
+
+        macc.io.in_activation := m1.bits
+        macc.io.type_a := typeA
+        macc.io.mode := mode
+        macc.io.in_weights := m2.bits
+        macc.io.type_w := typeW
+        macc.io.enable := true.B
+        macc.io.rec_c := rec_c
+        result := macc.io.out.asTypeOf(self)
+        result
+      }
+
+      private def unsupported(op: String) = throw new UnsupportedOperationException(s"MxFloat: $op is not implemented (use mac_mx)")
+
+      override def *(t: MxFloat): MxFloat = unsupported("*")
+
+      override def mac(m1: MxFloat, m2: MxFloat): MxFloat = unsupported("mac")
+
+      override def +(t: MxFloat): MxFloat = {
+        require(self.count == t.count)
+        require(!self.isRecoded && !t.isRecoded, "MxFloat + supports standard-format operands only")
+        val sigA = self.sigWidth
+        val expA = self.expWidth
+        val sigB = t.sigWidth
+        val expB = t.expWidth
+
+        val sig = sigA.max(sigB)
+        val exp = expA.max(expB)
+
+        val sum = Wire(MxFloat(exp, sig, self.count))
+
+        val result = self.bits.asTypeOf(Vec(self.count, UInt((expA + sigA).W))).zipWithIndex.map { case (elem, i) =>
+          val t_elem = t.bits.asTypeOf(Vec(t.count, UInt((expB + sigB).W)))(i)
+
+          val rec_elem = recFNFromFN(expA, sigA, elem)
+          val rec_t = recFNFromFN(expB, sigB, t_elem)
+
+          // resize
+          val self_resizer = Module(new RecFNToRecFN(expA, sigA, exp, sig))
+          self_resizer.io.in := rec_elem
+          self_resizer.io.roundingMode := consts.round_near_even // consts.round_near_maxMag
+          self_resizer.io.detectTininess := consts.tininess_afterRounding
+          val self_rec_resized = self_resizer.io.out
+
+          val t_resizer = Module(new RecFNToRecFN(expB, sigB, exp, sig))
+          t_resizer.io.in := rec_t
+          t_resizer.io.roundingMode := consts.round_near_even // consts.round_near_maxMag
+          t_resizer.io.detectTininess := consts.tininess_afterRounding
+          val t_rec_resized = t_resizer.io.out
+
+          // recoded one
+          val in_to_rec_fn = Module(new INToRecFN(1, exp, sig))
+          in_to_rec_fn.io.signedIn := false.B
+          in_to_rec_fn.io.in := 1.U
+          in_to_rec_fn.io.roundingMode := consts.round_near_even // consts.round_near_maxMag
+          in_to_rec_fn.io.detectTininess := consts.tininess_afterRounding
+          val one_rec = in_to_rec_fn.io.out
+
+          // add
+          val muladder = Module(new MulAddRecFN(exp, sig))
+          muladder.io.op := 0.U
+          muladder.io.roundingMode := consts.round_near_even // consts.round_near_maxMag
+          muladder.io.detectTininess := consts.tininess_afterRounding
+          muladder.io.a := t_rec_resized
+          muladder.io.b := one_rec
+          muladder.io.c := self_rec_resized
+
+          fNFromRecFN(exp, sig, muladder.io.out)
+
+        }
+        sum := VecInit(result).asTypeOf(sum)
+        sum
+      }
+
+      override def -(t: MxFloat): MxFloat = unsupported("-")
+
+      // PE OS-path shift; MX runs WS only, so it passes through
+      override def >>(u: UInt): MxFloat = self
+
+      // DMA max-pool always elaborates this; pooling is unsupported for MxFloat
+      override def >(t: MxFloat): Bool = false.B
+
+      override def withWidthOf(t: MxFloat): MxFloat = {
+
+        if (t.expWidth != self.expWidth || t.sigWidth != self.sigWidth || t.count != self.count || t.isRecoded != self.isRecoded || t.pad != self.pad) {
+          val result = Wire(MxFloat(t.expWidth, t.sigWidth, self.count, t.isRecoded, t.pad))
+          val elems = Wire(Vec(self.count, UInt((t.expWidth + t.sigWidth + (if (t.isRecoded) 1 else 0)).W)))
+          val input = self.bits.asTypeOf(Vec(self.count, UInt((self.expWidth + self.sigWidth + (if (self.isRecoded) 1 else 0)).W)))
+
+          for (i <- 0 until self.count) {
+            val elem = input(i)
+            val self_rec = if (self.isRecoded) elem else recFNFromFN(self.expWidth, self.sigWidth, elem)
+
+            val resizer = Module(new RecFNToRecFN(self.expWidth, self.sigWidth, t.expWidth, t.sigWidth))
+            resizer.io.in := self_rec
+            resizer.io.roundingMode := consts.round_near_even // consts.round_near_maxMag
+            resizer.io.detectTininess := consts.tininess_afterRounding
+
+            elems(i) := (if (result.isRecoded) resizer.io.out else fNFromRecFN(t.expWidth, t.sigWidth, resizer.io.out))
+          }
+          result := elems.asTypeOf(result)
+          result
+        } else {
+          self
+        }
+      }
+
+      // PE OS path and AccumulatorScale elaborate this; MX values need no clipping
+      override def clippedToWidthOf(t: MxFloat): MxFloat = self
+
+      // Packed elements (count x (exp+sig[+1 recoded]) bits, sign = MSB of each): zero every negative one.
+      override def relu: MxFloat = {
+        val w = self.expWidth + self.sigWidth + (if (self.isRecoded) 1 else 0)
+        val out = Wire(chiselTypeOf(self))
+        out.bits := VecInit((0 until self.count).map { i =>
+          val e = self.bits(i * w + w - 1, i * w)
+          Mux(e(w - 1), 0.U(w.W), e)
+        }).asUInt.pad(self.bits.getWidth)
+        out
+      }
+
+      override def zero: MxFloat = 0.U.asTypeOf(self)
+      override def identity: MxFloat = unsupported("identity")
+      override def minimum: MxFloat = unsupported("minimum")
+
+    }
+
   }
 }
