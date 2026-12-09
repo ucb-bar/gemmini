@@ -324,7 +324,6 @@ project/plugins/project/
 # Scala-IDE specific
 .scala_dependencies
 .worksheet
-.metals
 ### Java template
 *.class
 
@@ -343,19 +342,4 @@ hs_err_pid*
 configs/
 generated-src/
 waveforms/
-project/
 
-.vscode
-__pycache__/
-fsdb*
-
-# mxgemmini session/dev artifacts (local only, not for upstream)
-planning/
-waveform-debug/
-CLAUDE.md
-.claude/
-.mcp.json
-run_*.sh
-
-# npu-exploration (unlinked; kept locally)
-/npu-exploration/
