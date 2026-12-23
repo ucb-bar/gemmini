@@ -18,6 +18,7 @@ class ExControllerMxScalingIO(
   scaleMemWriteAddrWidth: Int,
   meshRows: Int,
   tileRows: Int,
+  robIdWidth: Int,
 ) extends Bundle {
   val scale_mem_mvout_base_addr_act = Output(UInt(scaleMemWriteAddrWidth.W))
   val quant_lut_update_granularity = Output(UInt(16.W))
@@ -37,6 +38,12 @@ class ExControllerMxScalingIO(
   // requant output lut_en: E4M3-quad (4-bit LUT) vs E4M3-single (8-bit), both format0/altfmt0
   val lut_en_out = Output(Bool())
   val enable_MXQuant = Output(Bool())
+  val cfg_ex_applied = Output(Bool())   // pulse: a full config_ex (not strides only) took effect this cycle
+  // the command at the head of the queue is a config the store path reads: its reservation station id, whose data it waits
+  // for ({every older store, older flat ones}), and whether its stores are complete and that data has left the store path
+  val cfg_id = Output(UInt(robIdWidth.W))
+  val cfg_waits = Output(UInt(2.W))
+  val cfg_stores_done = Input(Bool())
   // requantizer also writes output act scales into the act-scale window (transposed) for the next matmul
   val scale_resident = Output(Bool())
   // Scale-loader "landed" flags, index sel*2 + half (sel 0 = act, 1 = wgt; half = dest bit 12).
@@ -53,6 +60,10 @@ class ExControllerMxScalingIO(
   val act_lut_half = Output(UInt(1.W))
   val wgt_lut_halved = Output(Bool())   // weight lookups use LUT half wgt_lut_half ({half, local})
   val wgt_lut_half = Output(UInt(1.W))
+  // Cat(weight, half): a loop-managed config at the head of the queue needs this scale / codebook half loaded. All older
+  // computes have left the queue, so the half is unused once half_busy is clear
+  val scale_wanted = Output(Vec(4, Bool()))
+  val lut_wanted = Output(Vec(4, Bool()))
   val half_busy = Output(Vec(4, Bool()))   // Cat(weight, half): an in-flight read or compute still uses it
   val shared_acc = Output(Bool())   // mode8 writes the shared (act-quad) acc layout (CONFIG_SCALE_MEM rs2[19])
   val wgt_lut_kblock = Output(Bool())   // weight codebooks: one set per K-block of the loop (CONFIG_SCALE_MEM rs2[22])
@@ -134,7 +145,7 @@ class ExecuteController[T <: Data, U <: Data, V <: Data](xLen: Int, tagWidth: In
     val read_d = Output(Bool())
     val read_a = Output(Bool())
 
-    val mx = if (use_mx_scaling) { Some(new ExControllerMxScalingIO(scale_mem.get.ScaleMemWriteAddrWidth, meshRows, tileRows))} else {None}
+    val mx = if (use_mx_scaling) { Some(new ExControllerMxScalingIO(scale_mem.get.ScaleMemWriteAddrWidth, meshRows, tileRows, ROB_ID_WIDTH))} else {None}
 
     // Runtime LUT-usage flag from the Controller (set by MX_LOAD_LUT, cleared by MX_LUT_DISABLE).
     val lut_en = Input(Bool())
@@ -408,6 +419,9 @@ class ExecuteController[T <: Data, U <: Data, V <: Data](xLen: Int, tagWidth: In
   // Live {wgt, act} half; it rides with each read / compute, so a config that only flips halves needs no drain
   val cur_halves = (if (use_mx_scaling) Cat(mx_state.get.scale_mem_read_w_sel, mx_state.get.scale_mem_read_act_sel) else 0.U(2.W))
   val cfg_managed = RegInit(false.B)   // the live CONFIG_SCALE_MEM was loop-managed (rs2[17])
+  // MX: a config the store path reads is applied after the older stores that read it. It waits here, not in the
+  // reservation station, so that it still counts as the second command a lone preload needs to start.
+  val cfg_ok = if (use_mx_scaling) io.mx.get.cfg_stores_done else true.B
   val halves_only = (if (use_mx_scaling) { val st = mx_state.get
     cfg_managed && rs2s(0)(17) && !st.enable_mxquant && !st.scale_resident && !rs1s(0)(63) && !rs1s(0)(62) &&
     rs1s(0)(32, 0) === st.scale_mem_mvout_base_addr_act && rs2s(0)(15, 0) === st.quant_lut_update_granularity
@@ -574,6 +588,15 @@ class ExecuteController[T <: Data, U <: Data, V <: Data](xLen: Int, tagWidth: In
     io.mx.get.scaleMemCntl.loop_bound_k := mx_state.get.loop_bound_k
     io.mx.get.scaleMemCntl.slots := lut_slots
     io.mx.get.scale_cfg.valid := false.B
+    io.mx.get.cfg_ex_applied := false.B
+    io.mx.get.cfg_id := cmd.bits(0).rob_id.bits
+    io.mx.get.cfg_waits := Mux(cmd.valid(0), cmd.bits(0).mxMode.st_cfg, 0.U)
+    val managed_cfg = cmd.valid(0) && functs(0) === CONFIG_SCALE_MEM
+    for (x <- 0 until 4) {
+      val sel = (if (x >= 2) rs1s(0)(61) else rs1s(0)(60)) === (x % 2 == 1).B
+      io.mx.get.scale_wanted(x) := managed_cfg && sel && rs2s(0)(17) && (if (x >= 2) true.B else !rs2s(0)(18))
+      io.mx.get.lut_wanted(x) := managed_cfg && sel && rs2s(0)(if (x >= 2) 21 else 20)
+    }
     io.mx.get.scale_cfg.bits  := Cat(rs2s(0)(17), rs1s(0)(61), rs1s(0)(60))
     io.mx.get.lut_cfg.valid := false.B
     io.mx.get.lut_cfg.bits  := Cat(rs2s(0)(21), rs2s(0)(20), rs1s(0)(61), rs1s(0)(60))
@@ -783,7 +806,7 @@ class ExecuteController[T <: Data, U <: Data, V <: Data](xLen: Int, tagWidth: In
 
       when(cmd.valid(0))
       {
-        when(DoConfig && (!matmul_in_progress || cfg_dtype_only) && !pending_completed_rob_ids.map(_.valid).reduce(_ || _)) {
+        when(DoConfig && cfg_ok && (!matmul_in_progress || cfg_dtype_only) && !pending_completed_rob_ids.map(_.valid).reduce(_ || _)) {
           val config_ex_rs1 = rs1s(0).asTypeOf(new ConfigExRs1(acc_scale_t_bits))
           val config_ex_rs2 = rs2s(0).asTypeOf(new ConfigExRs2)
 
@@ -793,6 +816,7 @@ class ExecuteController[T <: Data, U <: Data, V <: Data](xLen: Int, tagWidth: In
             val set_only_strides = config_ex_rs1.set_only_strides
 
             when (!set_only_strides) {
+              if (use_mx_scaling) { io.mx.get.cfg_ex_applied := true.B }
               if (has_nonlinear_activations) {
                 activation := config_ex_rs1.activation
               }
@@ -860,7 +884,7 @@ class ExecuteController[T <: Data, U <: Data, V <: Data](xLen: Int, tagWidth: In
           cmd.pop := 1.U
         }
 
-        .elsewhen(use_mx_scaling.B && functs(0) === CONFIG_SCALE_MEM && Mux(halves_only, !mesh_completing, !matmul_in_progress) &&
+        .elsewhen(use_mx_scaling.B && functs(0) === CONFIG_SCALE_MEM && cfg_ok && Mux(halves_only, !mesh_completing, !matmul_in_progress) &&
                     !pending_completed_rob_ids.map(_.valid).reduce(_ || _) &&
                     // rs2[16]: wait until this config's act/wgt scale halves have landed (loop-issued loads)
                     (if (use_mx_scaling) (!rs2s(0)(16) ||

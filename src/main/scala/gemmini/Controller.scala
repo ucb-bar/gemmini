@@ -392,6 +392,9 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
   val lut_half_ready = WireDefault(VecInit(Seq.fill(4)(false.B)))   // Cat(weight, half): LUT half LOADED and landed
   val lut_cfg_evt = WireDefault(0.U.asTypeOf(Valid(UInt(4.W))))   // Cat(w halved, a halved, w half, a half)
   val half_busy = WireDefault(VecInit(Seq.fill(4)(false.B)))         // Cat(weight, half) still used by in-flight work
+  // Cat(weight, half): the config at the head of the execute queue waits for this half to be loaded
+  val scale_wanted = WireDefault(VecInit(Seq.fill(4)(false.B)))
+  val lut_wanted = WireDefault(VecInit(Seq.fill(4)(false.B)))
   val (scale_loader_w, scale_loader_act, scale_loader_start) = if (outer.config.use_mx_scaling) {
     val s = outer.config.scale_mem.get
     val (gnode, gedge) = outer.mx_scale_loader_client.get.out.head
@@ -568,6 +571,9 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
       } .elsewhen (retire && !half_busy(x)) {
         hstate(x) := hFree
         retire := false.B
+      } .elsewhen (scale_wanted(x) && wait_free && cur_sx === x.U && hstate(x) === hInUse && !half_busy(x)) {
+        // Two managed configs in a row select this half: no config in between frees it, and its last user is done
+        hstate(x) := hFree
       }
       when (wait_free && cur_sx === x.U && hstate(x) === hFree) { hstate(x) := hLoaded }
     }
@@ -584,7 +590,9 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     mx_requantizer.foreach(_.flex_io.get := r)
   }
 
-  // Runtime LUT-usage flag: MX_LOAD_LUT sets it, MX_LUT_DISABLE clears it, default off.
+  // Runtime LUT-usage flag: MX_LOAD_LUT sets it, MX_LUT_DISABLE clears it, default off. A load that a loop issues for its
+  // own codebooks leaves it alone: it runs ahead of older stores, which would switch from E4M3 to codebook output. Its
+  // codebooks are for operands only, and the loop's CONFIG_SCALE_MEM turns those on in order.
   val mx_lut_en = RegInit(false.B)
   ex_controller.io.lut_en := mx_lut_en
   // Per-operand LUT-usage (MX_LOAD_LUT sel: 1=act, 0=weight): each operand's single-vs-quad, vs global.
@@ -728,6 +736,8 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
       } .elsewhen (retire && !half_busy(x)) {
         lstate(x) := hFree
         retire := false.B
+      } .elsewhen (lut_wanted(x) && c_valid(fptr) && c_wait(fptr) && f_x === x.U && lstate(x) === hInUse && !half_busy(x)) {
+        lstate(x) := hFree   // as for the scale halves
       }
     }
 
@@ -1104,9 +1114,86 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     m.wgt_fp6 := Cat(fm_d_w, fm_d_w && fm_alt_w_n)
     m.shared := false.B
     m.slot := 0.U
+    m.st_cfg := 0.U   // set at the head of raw_cmd_q
   }
 
-  val raw_cmd = raw_cmd_q.io.deq
+  // MX: program order between stores and the execute-side configs they read.
+  // The store path (StoreController, Scratchpad, AccumulatorScale, MxRequantizer) reads the output format and the
+  // requantizer's scale-output state from the ExecuteController when the data passes, not from the store command. So a
+  // config that changes this state must be applied after every older store that reads it has left the store path, and
+  // before any younger one enters it. Three places keep that order:
+  //  1. Here: a config that loop stores read waits at the head of the command queue while a loop is being unrolled, so
+  //     that all older stores are in the reservation station before the config is. Such a config is
+  //       - a full config_ex (not strides only), unless it repeats the previous one or the output is BF16 before and
+  //         after (the datatype-only switch that overlap_mx_format_switch overlaps with the running loop);
+  //       - a CONFIG_SCALE_MEM while the output is requantized (it sets where the requantizer writes the block scales).
+  //     Flat stores also take their tile layout from the live state, so they are ordered with every full config_ex that
+  //     is not a repeat. With BF16 output the only thing they read of a CONFIG_SCALE_MEM is the J bound, for the row
+  //     step in the scratchpad, so just the flat stores into the scratchpad are ordered with it.
+  //  2. The reservation station makes younger stores wait for the config, so the stores there that do not wait for it are
+  //     the older ones. The config is still issued in order; the ExecuteController applies it once those are complete and
+  //     their data has left the store path (cfg_stores_done). Loads and VPU ops behind it go on, computes wait for it.
+  //  3. LoopMatmul starts a loop's execute and store units only once an older format switch is applied.
+  // Commands from software that take effect when they are dispatched instead of in a queue (MX_LOAD_SCALES, MX_LOAD_LUT,
+  // MX_LUT_DISABLE, MX_SCALE_FMT) are not ordered with queued work. Software fences before and after them (after an
+  // MX_LOAD_SCALES, a CONFIG_SCALE_MEM with rs2[16] may wait for it instead), and before the first loop that manages its
+  // own scales or codebooks if older work still uses ones that software loaded. The loads a loop issues for itself need
+  // no fence: they and the loop's config take turns on the two halves.
+  // Every wait added here is for older commands. Two waits for younger commands exist besides, and software has to keep
+  // other commands out of them:
+  //  - A CONFIG_SCALE_MEM with rs2[17] waits for its gated MX_LOAD_SCALES. They come directly in front of it or directly
+  //    behind it, without a loop or a fence in between.
+  //  - A PRELOAD starts once a second execute command is behind it. Its COMPUTE comes directly behind it: a
+  //    CONFIG_SCALE_MEM in between waits for the mesh to empty, and a store of the result waits for the PRELOAD.
+  val raw_cmd_head = raw_cmd_q.io.deq
+  val raw_cmd = Wire(Decoupled(chiselTypeOf(raw_cmd_head.bits)))
+  val loops_unrolling = Wire(Bool())   // driven below, next to io.busy
+  val hold_store_cfg = WireDefault(false.B)
+  val head_st_cfg = WireDefault(0.U(2.W))   // the head is a config that {every, every flat} store reads
+  val fmt_switch_pending = WireDefault(false.B)   // a config_ex that switches the format left the queue and is not applied yet
+  if (outer.config.use_mx_scaling && outer.config.mx_ordered_store_configs) {
+    val hc = raw_cmd_head.bits.cmd
+    val hx = hc.rs1.asTypeOf(new ConfigExRs1(acc_scale_t_bits))
+    val head_cfg_ex = hc.inst.funct === CONFIG_CMD && hc.rs1(1, 0) === CONFIG_EX && !hx.set_only_strides
+    val head_scale_cfg = hc.inst.funct === CONFIG_SCALE_MEM
+    // the last full config_ex in program order (none yet after reset)
+    val last_valid = RegInit(false.B)
+    val last_rs1 = Reg(UInt(hc.rs1.getWidth.W))
+    val last_rs2 = Reg(UInt(hc.rs2.getWidth.W))
+    val last_out_bf16 = last_valid && last_rs1.asTypeOf(new ConfigExRs1(acc_scale_t_bits)).output_mx_format === 3.U
+    val repeats_last = last_valid && hc.rs1 === last_rs1 && hc.rs2 === last_rs2
+    val stays_bf16 = last_out_bf16 && hx.output_mx_format === 3.U
+    when (raw_cmd_head.fire && head_cfg_ex) {
+      last_valid := true.B
+      last_rs1 := hc.rs1
+      last_rs2 := hc.rs2
+    }
+    val head_fmt_switch = head_cfg_ex && !repeats_last && !stays_bf16
+    val head_all = head_fmt_switch || (head_scale_cfg && !last_out_bf16)
+    head_st_cfg := Cat(head_all, head_cfg_ex && !repeats_last)
+    hold_store_cfg := head_all && loops_unrolling
+    // Loops behind a format switch: LoopMatmul's execute and store units read the formats from the ExecuteController
+    // when a loop starts, so they wait until the switch is applied. Full config_ex commands are applied in the order
+    // they leave this queue (LoopConv's own config_ex is strides only), so counting both ends identifies the switch.
+    val cfgx_left = RegInit(0.U(8.W))      // full config_ex commands that left the queue
+    val cfgx_applied = RegInit(0.U(8.W))   // full config_ex commands the ExecuteController applied
+    val switch_seq = Reg(UInt(8.W))        // cfgx_left count of the newest format switch
+    val switch_pending = RegInit(false.B)
+    val applied = ex_controller.io.mx.get.cfg_ex_applied
+    when (applied) {
+      cfgx_applied := cfgx_applied + 1.U
+      when (cfgx_applied + 1.U === switch_seq) { switch_pending := false.B }
+    }
+    when (raw_cmd_head.fire && head_cfg_ex) {
+      cfgx_left := cfgx_left + 1.U
+      when (head_fmt_switch) { switch_pending := true.B; switch_seq := cfgx_left + 1.U }
+    }
+    fmt_switch_pending := switch_pending
+  }
+  raw_cmd.valid := raw_cmd_head.valid && !hold_store_cfg
+  raw_cmd.bits := raw_cmd_head.bits
+  raw_cmd.bits.mx.foreach(_.st_cfg := head_st_cfg)
+  raw_cmd_head.ready := raw_cmd.ready && !hold_store_cfg
 
   val max_lds = reservation_station_entries_ld
   val max_exs = reservation_station_entries_ex
@@ -1129,7 +1216,8 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     new ComputeRs(mvin_rows_bits, mvin_cols_bits, local_addr_t), new ComputeRs(mvin_rows_bits, mvin_cols_bits, local_addr_t),
     new MvoutSpadRs1(32, local_addr_t), new MvoutRs2(mvout_rows_bits, mvout_cols_bits, local_addr_t),
     vec_bypass = has_vpu || spad_requant_en, ld_bypass = use_mx_scaling, use_mx_scaling = use_mx_scaling,
-    lut_quad = e4m3QuadThroughput, overlap_switch = overlap_mx_format_switch && use_mx_scaling) }
+    lut_quad = e4m3QuadThroughput, overlap_switch = overlap_mx_format_switch && use_mx_scaling,
+    ordered_configs = use_mx_scaling && outer.config.mx_ordered_store_configs) }
 
   if (use_mx_scaling) {
     loop_matmul.io.activation_mx_format := ex_controller.io.mx.get.activation_mx_format_out
@@ -1139,6 +1227,7 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     // 8-bit requant codes (E4M3-single / direct FP6) vs 4-bit (FP4, LUT index): what a paired acc row stores as
     loop_matmul.io.out_byte_codes := ex_controller.io.mx.get.output_MxFormat === 0.U &&
       !ex_controller.io.mx.get.lut_en_out && !ex_controller.io.mx.get.out_altfmt_out
+    loop_matmul.io.fmt_switch_pending := fmt_switch_pending
 
     ex_controller.io.mx.get.scale_landed := scale_loader_landed
     ex_controller.io.mx.get.scale_ready  := scale_loader_ready
@@ -1146,7 +1235,8 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     ex_controller.io.mx.get.lut_ready := lut_half_ready
     lut_cfg_evt := ex_controller.io.mx.get.lut_cfg
     half_busy := ex_controller.io.mx.get.half_busy
-    loop_matmul.io.lut_granularity := ex_controller.io.mx.get.quant_lut_update_granularity
+    scale_wanted := ex_controller.io.mx.get.scale_wanted
+    lut_wanted := ex_controller.io.mx.get.lut_wanted
     mx_requantizer.get.io.loop_bound_i := ex_controller.io.mx.get.scaleMemCntl.loop_bound_i
     mx_requantizer.get.io.loop_bound_j := ex_controller.io.mx.get.scaleMemCntl.loop_bound_j
     mx_requantizer.get.io.loop_bound_k := ex_controller.io.mx.get.scaleMemCntl.loop_bound_k
@@ -1188,12 +1278,12 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
   } else {
     // Non-MX: drive the MX ports to inert defaults
     loop_matmul.io.activation_mx_format := 0.U
-    loop_matmul.io.lut_granularity := 0.U
     // true = one tile per DIM x DIM acc block (non-MX addressing); false is the E4M3-single 4-tiles-per-group packing
     loop_matmul.io.mx_multi_elem := true.B
     loop_matmul.io.mx_multi_elem_act := false.B
     loop_matmul.io.output_mx_format := 0.U
     loop_matmul.io.out_byte_codes := false.B
+    loop_matmul.io.fmt_switch_pending := false.B
 
     store_controller.io.loop_bound_j := 0.U
     store_controller.io.activation_mx_type := 0.U
@@ -1607,8 +1697,35 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
   assert(!(vec_issue.fire && vec_is_sr && sr_run), "SPAD_REQUANT issued while one is still running")
 
   // Wire up global RoCC signals
-  io.busy := raw_cmd.valid || loop_conv_unroller_busy || loop_matmul_unroller_busy || reservation_station.io.busy || spad.module.io.busy || unrolled_cmd.valid || loop_cmd.valid || conv_cmd.valid || scale_loader_busy || lut_loader_busy ||
-    spad.module.io.vpu_busy || sr.map(_.io.busy).getOrElse(false.B) || vec_run || sfout_outstanding =/= 0.U
+  val scale_flush_busy = mx_requantizer.map(_.io.scale_flush_busy).getOrElse(false.B)
+  io.busy := raw_cmd_head.valid || loop_conv_unroller_busy || loop_matmul_unroller_busy || reservation_station.io.busy || spad.module.io.busy || unrolled_cmd.valid || loop_cmd.valid || conv_cmd.valid || scale_loader_busy || lut_loader_busy ||
+    spad.module.io.vpu_busy || sr.map(_.io.busy).getOrElse(false.B) || vec_run || sfout_outstanding =/= 0.U || scale_flush_busy
+  // (without LoopConv, conv_cmd is the held command itself)
+  loops_unrolling := loop_conv_unroller_busy || loop_matmul_unroller_busy || (if (has_loop_conv) conv_cmd.valid else false.B)
+
+  // A config at the head of the execute queue is applied once the stores it waits for are complete in the reservation
+  // station and their data is out of the store path. Younger stores wait for the config, so all data there is older.
+  reservation_station.io.cfg_id := 0.U
+  val store_beats = spad.module.io.store_busy   // store data that has not passed the requantizer yet, or has just done so
+  val cfg_flush = WireDefault(false.B)
+  if (use_mx_scaling) ex_controller.io.mx.get.cfg_stores_done := true.B
+  if (use_mx_scaling && outer.config.mx_ordered_store_configs) {
+    val mx = ex_controller.io.mx.get
+    val store_data = store_beats || sfout_outstanding =/= 0.U || scale_flush_busy
+    val flat_data = RegInit(false.B)   // the store path may hold data of a flat store
+    flat_data := reservation_station.io.flat_st_issued || (flat_data && store_data)
+    reservation_station.io.cfg_id := mx.cfg_id
+    mx.cfg_stores_done := reservation_station.io.cfg_stores_done &&
+      !(mx.cfg_waits(1) && store_data) && !(mx.cfg_waits(0) && flat_data)
+    cfg_flush := mx.cfg_waits =/= 0.U && reservation_station.io.cfg_stores_done && !store_beats
+  }
+  // The requantizer collects the block scales of a column into words. A word that the stores so far leave partly filled
+  // is written out as soon as something waits for it: a config behind those stores, a SPAD_REQUANT, or a fence (no store
+  // is left anywhere in the accelerator).
+  mx_requantizer.foreach(_.io.scale_flush := cfg_flush ||
+    (reservation_station.io.vec_sr_waiting && rq_quiet && !store_beats) ||
+    !(raw_cmd_head.valid || loops_unrolling || loop_cmd.valid || unrolled_cmd.valid || reservation_station.io.st_busy ||
+      store_beats))
 
   io.interrupt := tlb.io.exp.map(_.interrupt).reduce(_ || _)
 
@@ -1729,7 +1846,7 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
             lut_loader_start.get.bits.half      := unrolled_cmd.bits.cmd.rs2(41)
             lut_loader_start.get.bits.gated     := unrolled_cmd.bits.cmd.rs2(42).asBool
             unrolled_cmd.ready := lut_loader_start.get.ready
-            when (unrolled_cmd.valid && unrolled_cmd.ready) {
+            when (unrolled_cmd.valid && unrolled_cmd.ready && !unrolled_cmd.bits.cmd.rs2(42)) {
               mx_lut_en := true.B
               val lsel = unrolled_cmd.bits.cmd.rs2(33, 32)   // 1=act, 0=weight, 2=output
               when (lsel === 1.U) { mx_lut_a_en := true.B }

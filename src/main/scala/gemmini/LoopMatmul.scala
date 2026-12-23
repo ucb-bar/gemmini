@@ -409,6 +409,7 @@ class LoopMatmulExecute(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth
 
     val idle = Output(Bool())
     val rob_overloaded = Input(Bool())
+    val wait_store = Input(Bool())   // an older loop has not issued the store of tile (j, i) yet: do not overwrite it
 
     val loop_id = Output(UInt(log2Up(concurrent_loops).W))
     val mx = Output(new MxCmdMode)   // mode of the command it issues (per K-block in a mixed-K loop)
@@ -548,7 +549,7 @@ class LoopMatmulExecute(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth
   cfg_cmd.rs2 := Cat(req.akmix && req.narrow_act, req.kmix && req.narrow_type, req.lut_kb, req.lut_cfg_w, req.lut_cfg,
     req.shared || mixed, req.scale_a_reuse, 1.U(1.W), 0.U(1.W), req.lut_gran)
 
-  io.cmd.valid := state =/= idle && !io.rob_overloaded && (state === cfg || ld_ahead) && !req.skip
+  io.cmd.valid := state =/= idle && !io.rob_overloaded && (state === cfg || ld_ahead) && !(state === pre && io.wait_store) && !req.skip
   io.cmd.bits := Mux(state === cfg, cfg_cmd, Mux(state === pre, pre_cmd, comp_cmd))
   assert(!(io.cmd.fire && state === cfg) || (req.max_i < 512.U && req.max_j < 512.U && req.max_k < 512.U),
     "MX loop bounds exceed CONFIG_SCALE_MEM's 9-bit fields")
@@ -1343,7 +1344,7 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
                  mvin_rs2_t: MvinRs2, preload_rs1_t: PreloadRs, preload_rs2_t: PreloadRs,
                  compute_rs1_t: ComputeRs, compute_rs2_t: ComputeRs, mvout_spad_rs1_t: MvoutSpadRs1, mvout_rs2_t: MvoutRs2,
                  vec_bypass: Boolean = false, ld_bypass: Boolean = false, use_mx_scaling: Boolean = true, lut_quad: Boolean = false,
-                 overlap_switch: Boolean = false)
+                 overlap_switch: Boolean = false, ordered_configs: Boolean = false)
                 (implicit p: Parameters) extends Module {
   val iterator_bitwidth = 16
   val tilesPerMxBlock = MxGeom(block_size).T
@@ -1367,11 +1368,12 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
     val activation_mx_format = Input(UInt(2.W))
     val output_mx_format = Input(UInt(2.W))
     val out_byte_codes = Input(Bool())   // requant output is 8-bit codes (E4M3-single / direct FP6), not 4-bit
+    // a config_ex that changes the output format is on its way to the ExecuteController: the formats above are stale
+    val fmt_switch_pending = Input(Bool())
     val mx_multi_elem = Input(Bool())   // throughput: 2 elements/lane (datatype-independent)
     val mx_multi_elem_act = Input(Bool())   // ACTIVATION (output-row) throughput
     val vec_space = Input(Bool())   // RS vector queue can take one more VPU_EXEC
     val ld_space = Input(Bool())    // RS load queue can take one more mvin / config_ld
-    val lut_granularity = Input(UInt(16.W))   // live LUT update granularity G (codebooks per 2^G rows)
   })
 
   // Create states
@@ -1534,6 +1536,23 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
   when (st_run.kmix || st_run.akmix) { stC.io.ex_k := 0.U; stC.io.ex_j := 0.U; stC.io.ex_i := 0.U }
   when (loops(stC_spad.io.loop_id).kmix || loops(stC_spad.io.loop_id).akmix) { stC_spad.io.ex_k := 0.U; stC_spad.io.ex_j := 0.U; stC_spad.io.ex_i := 0.U }
 
+  // Scratchpad loops in a row write the same accumulator half (unless inc_acc_addr is set). The younger one overwrites a
+  // tile only once the older one has issued the tile's store; from there the reservation station orders the two. The
+  // stores step through the tiles in the same order as the computes (j outer, i inner).
+  val head_unstored = ordered_configs.B && ex.io.loop_id =/= head_loop_id && head_loop.configured && head_loop.spad_only &&
+    !head_loop.inc_acc_addr && !head_loop.st_completed && !is_resadd
+  val head_stored = {
+    val (h, l) = (head_loop, loops(ex.io.loop_id))
+    val same_tiles = h.max_i === l.max_i && h.max_j === l.max_j && h.narrow_type === l.narrow_type &&
+      h.narrow_act === l.narrow_act && h.shared_acc === l.shared_acc && !h.kmix && !h.akmix && !l.kmix && !l.akmix
+    // the store unit's steps: 4 column tiles (single), 2 (pairs of them), or 1; and pairs of row tiles (see st_ex_ji)
+    val tile_j = Mux(h.shared_acc || (h.narrow_act && !h.narrow_type), ex.io.j >> 1, Mux(h.narrow_type, ex.io.j, ex.io.j >> 2))
+    val tile_i = Mux(h.shared_acc || (h.narrow_type && !h.narrow_act), ex.io.i >> 1, ex.io.i)
+    h.st_started && (stC_spad.io.idle || (same_tiles &&
+      (stC_spad.io.j > tile_j || (stC_spad.io.j === tile_j && stC_spad.io.i > tile_i))))
+  }
+  ex.io.wait_store := head_unstored && !head_stored
+
   // when loop matmul is used as resadd unroller
   // skip ex
   // track ldB instead of ex
@@ -1553,6 +1572,13 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
   val cfg_reads_act0 = RegInit(true.B)
   when (cmd.fire && cmd.bits.cmd.inst.funct === CONFIG_SCALE_MEM) {
     cfg_reads_act0 := !(cmd.bits.cmd.rs2(17) && cmd.bits.cmd.rs1(60) && !cmd.bits.cmd.rs1(63))
+  }
+
+  // LUT update granularity G (codebooks per 2^G rows) of the last scale config seen, which may still be queued. The next one
+  // passes a loop only when the loop has issued all its computes, so this is the value ahead of every loop that reads it.
+  val lut_granularity = if (use_mx_scaling) RegInit(0.U(5.W)) else 0.U(5.W)
+  if (use_mx_scaling) {
+    when (cmd.fire && cmd.bits.cmd.inst.funct === CONFIG_SCALE_MEM) { lut_granularity := cmd.bits.cmd.rs2(4, 0) }
   }
 
   // Create config registers
@@ -1930,10 +1956,10 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
     val ldl_is_b = !ldl_need_a
     val ldl_rows = (ldl_loop.max_i * block_size.U) << ldl_loop.narrow_act
     // kblock codebooks: one set per K-block, contiguous in DRAM; at least one codebook per K-block
-    val ldl_cb_kb = ((ldl_loop.max_j * block_size.U) << ldl_loop.narrow_type) >> io.lut_granularity(4, 0)
+    val ldl_cb_kb = ((ldl_loop.max_j * block_size.U) << ldl_loop.narrow_type) >> lut_granularity
     val ldl_cols = Mux(ldl_cb_kb === 0.U, 1.U, ldl_cb_kb) *
       Mux(ldl_loop.kmix, ldl_loop.nlut, Mux(ldl_loop.lut_kb, ldl_loop.max_k / tilesPerMxBlock.U, 1.U))
-    val ldl_num  = Mux(ldl_is_b, ldl_cols, ldl_rows >> io.lut_granularity(4, 0))
+    val ldl_num  = Mux(ldl_is_b, ldl_cols, ldl_rows >> lut_granularity)
     val ldl_fmt  = MxCmdMode.fmt(Mux(ldl_is_b, ldl_loop.mx.wgt, ldl_loop.mx.act))
     val ldl_ebits = Mux(ldl_fmt === 1.U, 6.U(6.W), 8.U(6.W))   // FP6 codebooks 6 b, FP8 8 b
     val ldl_go = ldl_loop.configured && !ldl_loop.ldl_done
@@ -1986,7 +2012,7 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
   ex.io.req.bits.scale_a_reuse := loop_requesting_ex.lds_a_reuse
   ex.io.req.bits.lut_cfg := loop_requesting_ex.a_lut_addr =/= 0.U
   ex.io.req.bits.lut_cfg_w := wlut(loop_requesting_ex)
-  ex.io.req.bits.lut_gran := io.lut_granularity
+  ex.io.req.bits.lut_gran := lut_granularity
   assert(!(loop_requesting_ex.configured && (loop_requesting_ex.kmix || loop_requesting_ex.akmix) &&
            (block_size < 16).B), "mixed-K loops need DIM >= 16 (shared acc layout)")
   assert(!(loop_requesting_ex.configured && loop_requesting_ex.akmix && loop_requesting_ex.a_scale_addr === 0.U),
@@ -2004,6 +2030,10 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
   // after a parked config_ex, a loop's computes and D loads wait for its emission; A/B/scale/codebook loads run ahead
   when (pend_cfg && !pend_old(loop_requesting_ex_id)) { ex.io.req.valid := false.B }
   when (pend_cfg && !pend_old(ldD.io.loop_id)) { arb.io.in(4).valid := false.B; ldD.io.cmd.ready := false.B }
+  // the execute and store units take the live formats when they start: a loop behind a format switch waits until the
+  // switch is applied (its A / B / scale / codebook loads still run ahead)
+  when (io.fmt_switch_pending) { ex.io.req.valid := false.B }
+  when (io.fmt_switch_pending && !loops(ldD.io.loop_id).ex_started) { arb.io.in(4).valid := false.B; ldD.io.cmd.ready := false.B }
 
   when (ex.io.req.fire) {
     loop_requesting_ex.running := true.B
@@ -2126,6 +2156,9 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
     stC.io.req.bits.addr_start := loop_requesting_st.resadd_addr_start
     stC.io.req.valid := !loop_requesting_st.st_started && loop_requesting_st.configured
   }
+  // a loop with no computes of its own (store-only, resadd) starts its store unit without an execute start, so the
+  // store unit waits for a pending format switch as well (after the resadd override above: the last assignment wins)
+  when (io.fmt_switch_pending) { stC.io.req.valid := false.B; stC_spad.io.req.valid := false.B }
   // Handle completed signals
   when (ldA.io.idle && loops(ldA.io.loop_id).running && loops(ldA.io.loop_id).lda_started) {
     loops(ldA.io.loop_id).lda_completed := true.B
@@ -2172,6 +2205,7 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
   val gen_ids = VecInit(Seq(lds_gen_id, ldl_gen_id, stC.io.loop_id, ex.io.loop_id, ldD.io.loop_id, ldab_id,
     stC_spad.io.loop_id))
   gen_mx := Mux(arb.io.chosen === 3.U, ex.io.mx, loops(gen_ids(arb.io.chosen)).mx)
+  gen_mx.st_cfg := 0.U   // host configs only
 
 }
 
@@ -2182,12 +2216,12 @@ object LoopMatmul {
             mvin_rs2_t: MvinRs2, preload_rs1_t: PreloadRs, preload_rs2_t: PreloadRs,
             compute_rs1_t: ComputeRs, compute_rs2_t: ComputeRs, mvout_spad_rs1_t: MvoutSpadRs1, mvout_rs2_t: MvoutRs2,
             vec_bypass: Boolean = false, ld_bypass: Boolean = false, use_mx_scaling: Boolean = true, lut_quad: Boolean = false,
-            overlap_switch: Boolean = false)
+            overlap_switch: Boolean = false, ordered_configs: Boolean = false)
            (implicit p: Parameters): (DecoupledIO[GemminiCmd], Bool, Vec[Bool], LoopMatmul) = {
     val mod = Module(new LoopMatmul(block_size, coreMaxAddrBits, rob_size, max_lds, max_exs, max_sts,
       max_addr, max_acc_addr, input_w, acc_w, dma_max_bytes,
       mvin_rs2_t, preload_rs1_t, preload_rs2_t, compute_rs1_t, compute_rs2_t, mvout_spad_rs1_t, mvout_rs2_t, vec_bypass, ld_bypass,
-      use_mx_scaling, lut_quad, overlap_switch))
+      use_mx_scaling, lut_quad, overlap_switch, ordered_configs))
     mod.io.in <> in
     mod.io.ld_completed := ld_completed
     mod.io.st_completed := st_completed

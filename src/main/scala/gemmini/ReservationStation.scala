@@ -61,10 +61,17 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
     // vector queue: 0 = VPU idle, 1 = SPAD_REQUANT may start, 2 = FP4 SPAD_REQUANT may start; pending requant banks
     val vec_unit_ready = Input(Vec(3, Bool()))
     val vec_sr_fp4_waiting = Output(Bool())   // an FP4 SPAD_REQUANT is next and only waits for its unit
+    val vec_sr_waiting = Output(Bool())   // a SPAD_REQUANT of any format is next and only waits for its unit
+    val st_busy = Output(Bool())          // a store-queue entry is allocated and not yet complete
     val vec_pending_banks = Input(UInt(sp_banks.W))
     // MX single-element mode: a tile's preload C address is its 16-row acc group + a column-group offset (j * 4)
     val mx_packed_acc = Input(Bool())
     val vec_free = Output(UInt(5.W))   // free vector-queue entries
+    // MX store-visible configs: is every older store (and SPAD_REQUANT) that the config in execute entry cfg_id waits
+    // for complete? And: a flat store has been issued and is not complete
+    val cfg_id = Input(UInt(log2Up(reservation_station_entries_ex).W))
+    val cfg_stores_done = Output(Bool())
+    val flat_st_issued = Output(Bool())
     val ld_free = Output(UInt(log2Up(reservation_station_entries_ld + 1).W))   // free load-queue entries
     // has_loop_retire_counter: entry valid bits and this cycle's allocation (one-hot), order ld ++ ex ++ st ++ vec
     val entry_valid = Option.when(has_loop_retire_counter)(Output(UInt(n_all_entries.W)))
@@ -176,6 +183,21 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
   val solitary_preload = RegInit(false.B) // This checks whether or not the reservation station received a "preload" instruction, but hasn't yet received the following "compute" instruction
   io.busy := !empty && !(utilization === 1.U && solitary_preload)
   io.vec_free := PopCount(entries_vec.map(!_.valid))
+  // stores that no loop unit issued: they take tile layout and loop bounds from the live MX state
+  def is_flat_store(e: Entry): Bool = !e.is_config && !e.cmd.from_matmul_fsm && !e.cmd.from_conv_fsm
+  def reads_j_bound(e: Entry): Bool = is_flat_store(e) && e.cmd.cmd.inst.funct === STORE_SPAD_CMD   // of the live scale config
+  // Every store and SPAD_REQUANT behind a config it reads has its deps_ex bit set until the config completes. So the valid
+  // ones without that bit are older than the config, and it is applied once none of them is left. This is not part of
+  // ready(): the config is issued in order, and the ExecuteController waits for them before it applies it
+  val cfg_cmd = entries_ex(io.cfg_id).bits.cmd
+  val (cfg_after_all, cfg_after_flat) = (cfg_cmd.mxMode.st_cfg(1), cfg_cmd.mxMode.st_cfg(0))
+  val cfg_is_scale = cfg_cmd.cmd.inst.funct === CONFIG_SCALE_MEM
+  io.cfg_stores_done := !(entries_st.map(e => e.valid && !e.bits.is_config && !e.bits.deps_ex(io.cfg_id) &&
+      (cfg_after_all || (cfg_after_flat && is_flat_store(e.bits)) || (cfg_is_scale && reads_j_bound(e.bits)))) ++
+    entries_vec.map(e => e.valid && e.bits.cmd.cmd.inst.funct === SPAD_REQUANT && !e.bits.deps_ex(io.cfg_id) &&
+      cfg_after_all && !cfg_is_scale)).reduce(_ || _)
+  io.st_busy := entries_st.map(_.valid).reduce(_ || _)
+  io.flat_st_issued := entries_st.map(e => e.valid && e.bits.issued && is_flat_store(e.bits)).reduce(_ || _)
   io.ld_free := PopCount(entries_ld.map(!_.valid))
   
   // Tell the conv and matmul FSMs if any of their issued instructions completed
@@ -416,6 +438,11 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
     }
 
     val not_config = !new_entry.is_config
+    // a config_ex that sets formats (not strides only): the store path reads its output format live
+    def fmt_cfg(e: Entry): Bool = (use_mx_scaling && mx_ordered_store_configs).B && e.is_config &&
+      e.cmd.cmd.inst.funct === CONFIG_CMD && e.cmd.cmd.rs1(1, 0) === CONFIG_EX && !e.cmd.cmd.rs1(7)
+    def scale_cfg(e: Entry, reads_j: Bool): Bool = (use_mx_scaling && mx_ordered_store_configs).B &&
+      e.cmd.cmd.inst.funct === CONFIG_SCALE_MEM && (reads_j || e.cmd.mxMode.st_cfg(1))
     when (is_load) {
       // war/waw (after ex) | war/waw (after st)
       new_entry.deps_ld := VecInit(entries_ld.map { e => e.valid && !e.bits.issued }) // same q
@@ -465,6 +492,14 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
           e.bits.opa.valid && e.bits.opa_is_dst && new_entry.opa.bits.overlaps(e.bits.opa.bits)
         )
       })
+      // MX: a store also waits for every older config it reads that is still in the execute queue (the store path
+      // reads it when the data passes, not when the store was issued): a full config_ex, and a CONFIG_SCALE_MEM if the
+      // output is requantized or the store takes its row step from it
+      when (not_config) {
+        (new_entry.deps_ex zip entries_ex).foreach { case (d, e) =>
+          when (e.valid && (fmt_cfg(e.bits) || scale_cfg(e.bits, reads_j_bound(new_entry)))) { d := true.B }
+        }
+      }
 
       // new_entry.deps_st := VecInit(entries_st.map { e => e.valid && !e.bits.issued }) // same q
       new_entry.deps_st := VecInit(entries_st.map { e => e.valid }) // same q
@@ -489,10 +524,11 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
     new_entry.reads_act0 := Mux(is_scale_cfg, scale_cfg_after_sr, cfg_reads_act0)
     val sr_resident = is_sreq && cmd.rs1(29)
     when (is_vec) {
-      // after older ld/ex/st with row conflicts; SPAD_REQUANT also after every older store (shared requantizer)
+      // after older ld/ex/st with row conflicts; SPAD_REQUANT also after every older store (shared requantizer) and
+      // every older full config_ex (it reads the output format live; a VPU op takes everything from its own command)
       new_entry.deps_ld := VecInit(entries_ld.map { e => e.valid && !e.bits.is_config && conflicts(new_entry, e.bits) })
       new_entry.deps_ex := VecInit(entries_ex.map { e => e.valid && (conflicts(new_entry, e.bits) ||
-        (sr_resident && e.bits.reads_act0)) })
+        (sr_resident && e.bits.reads_act0) || (is_sreq && fmt_cfg(e.bits))) })
       new_entry.deps_st := VecInit(entries_st.map { e => e.valid && ((is_sreq && !bf16_store(e.bits.cmd.cmd)) ||
         conflicts(new_entry, e.bits)) })
       // vector entries: SPAD_REQUANT in order, VPUs side by side; across units ordered by row conflicts and shared
@@ -508,6 +544,11 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
     }
     // CONFIG_SCALE_MEM has no spad operands: skip the false RAW against queued mvins
     when (is_scale_cfg) { new_entry.deps_ld := VecInit(Seq.fill(reservation_station_entries_ld)(false.B)) }
+    // The other direction: a config the store path reads is applied after the older stores that read it. (A
+    // CONFIG_SCALE_MEM already waits for older SPAD_REQUANTs above; they take their scale address from their own command.)
+    if (use_mx_scaling && mx_ordered_store_configs) {
+      when (is_scale_cfg) { new_entry.deps_st := VecInit(Seq.fill(reservation_station_entries_st)(false.B)) }   // no operands
+    }
 
     new_entry.allocated_at := instructions_allocated
 
@@ -569,9 +610,11 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
   val vec_pending_banks = io.vec_pending_banks
 
   // (after the bank gate too: holding the accumulator side while a store still owes this SR's banks would deadlock)
-  io.vec_sr_fp4_waiting := entries_vec.map(e => e.valid && e.bits.ready() && !e.bits.issued &&
-    e.bits.cmd.cmd.inst.funct === SPAD_REQUANT && (e.bits.cmd.cmd.rs2(32) || e.bits.cmd.cmd.rs2(33)) &&
-    (entry_sp_banks(e) & vec_pending_banks) === 0.U).reduce(_ || _)
+  val sr_waiting = entries_vec.map(e => e.valid && e.bits.ready() && !e.bits.issued &&
+    e.bits.cmd.cmd.inst.funct === SPAD_REQUANT && (entry_sp_banks(e) & vec_pending_banks) === 0.U)
+  io.vec_sr_waiting := sr_waiting.reduce(_ || _)
+  io.vec_sr_fp4_waiting := (sr_waiting zip entries_vec).map { case (w, e) =>
+    w && (e.bits.cmd.cmd.rs2(32) || e.bits.cmd.cmd.rs2(33)) }.reduce(_ || _)
   // Issue commands which are ready to be issued
   Seq((ldq, io.issue.ld, entries_ld), (exq, io.issue.ex, entries_ex), (stq, io.issue.st, entries_st),
     (vecq, io.issue.vec, entries_vec))
