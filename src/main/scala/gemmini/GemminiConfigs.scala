@@ -82,6 +82,9 @@ case class GemminiArrayConfig[T <: Data : Arithmetic, U <: Data, V <: Data](
                                                                              max_in_flight_mem_reqs: Int = 16,
                                                                              // MX only: LoopMatmul parks a precision-switch config_ex so the next loop's loads overlap the running loop
                                                                              overlap_mx_format_switch: Boolean = true,
+                                                                             // MX only: keep a config that the store path reads (the config_ex output format, and the
+                                                                             // scale-output config of a requantized loop) in program order with stores. See Controller.scala.
+                                                                             mx_ordered_store_configs: Boolean = true,
 
                                                                              ex_read_from_spad: Boolean = true,
                                                                              ex_read_from_acc: Boolean = true,

@@ -418,6 +418,7 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
 
       // Misc. ports
       val busy = Output(Bool())
+      val store_busy = Output(Bool())   // busy without the load side: store DMA writer and the mvout queues
       val flush = Input(Bool())
       val counter = new CounterEventIO()
       val mx_req_io = new MxRequantizerAccMemIO(
@@ -751,6 +752,8 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
     reader.module.io.flush := io.flush
 
     io.busy := writer.module.io.busy || spad_writer.map(_.module.io.busy).getOrElse(false.B) || reader.module.io.busy ||
+      write_issue_q.io.deq.valid || write_norm_q.io.deq.valid || write_scale_q.io.deq.valid || write_dispatch_q.valid
+    io.store_busy := writer.module.io.busy || spad_writer.map(_.module.io.busy).getOrElse(false.B) ||
       write_issue_q.io.deq.valid || write_norm_q.io.deq.valid || write_scale_q.io.deq.valid || write_dispatch_q.valid
     io.store_drain_busy.foreach(_ := writer.module.io.busy || spad_writer.map(_.module.io.busy).getOrElse(false.B) ||
       write_issue_q.io.deq.valid || write_norm_q.io.deq.valid || write_scale_q.io.deq.valid || write_dispatch_q.valid ||

@@ -106,6 +106,8 @@ class MxRequantizerIO[T <: Data: Arithmetic](
   val linear_resident = Input(Bool())
   val sr_lut_rows = Input(Bool())    // LUT SPAD_REQUANT: act-out codebook = the beat's row (pair order) >> G
   val scale_flush_busy = Output(Bool())
+  // write out the staged partial words, one per cycle: no store that could fill them is on its way
+  val scale_flush = Input(Bool())
   // shared use (SPAD_REQUANT + BF16 acc beats): each beat's mx_mode picks quantize vs pass-through; quant_mode
   // overrides the format; only valid for 8-bit direct-coded formats
   val quant_mode = Input(Valid(UInt(2.W)))
@@ -590,6 +592,7 @@ class MxRequantizer[T <: Data](
   class ScaleEntry extends Bundle {
     val w = Vec(numOutBlocks, new ScaleWord); val v = Vec(numOutBlocks, Bool())
     val base = UInt(scaleMem_addr_width.W); val resident = Bool(); val act_off = UInt(scaleMemActWriteAddrWidth.W)
+    val partial = Bool()   // a flushed word
   }
   val scale_q = Module(new Queue(new ScaleEntry, 4))
   scale_room := scale_q.io.enq.ready
@@ -618,6 +621,19 @@ class MxRequantizer[T <: Data](
       st_word(sidx)       := word
     }
   }
+  // A loop with row padding, or a store of part of a block column, can leave a word partly filled. The Put is masked, so
+  // writing it early is safe: bytes that arrive later start the word again and write only themselves.
+  enq.partial := false.B
+  val st_part = VecInit(st_mask.map(_ =/= 0.U))
+  val st_sel  = PriorityEncoder(st_part)
+  when (io.scale_flush && !sc_fire && !io.linear_scales && st_part.asUInt.orR) {
+    enq.v          := VecInit((0 until numOutBlocks).map(k => (k == 0).B))
+    enq.w(0).data  := st_data(st_sel).asUInt
+    enq.w(0).mask  := st_mask(st_sel)
+    enq.w(0).off   := st_word(st_sel) << lgSW
+    enq.partial    := true.B
+    when (scale_q.io.enq.ready) { st_mask(st_sel) := 0.U }
+  }
   scale_q.io.enq.valid := enq.v.asUInt.orR
   scale_q.io.enq.bits  := enq
 
@@ -636,11 +652,13 @@ class MxRequantizer[T <: Data](
   io.scaleMem_write.bits.mask := cur.mask
   val g_mask  = cur.mask.asTypeOf(Vec(gran, UInt(8.W)))(dq_g)
   val act_on  = cur_v && head.resident && !dq_gend
-  io.scaleMem_write_act_resident.valid     := act_on && g_mask =/= 0.U
+  val g_full  = g_mask === "hff".U
+  val g_write = Mux(head.partial, g_full, g_mask =/= 0.U)   // the act window has no byte mask: only whole granules
+  io.scaleMem_write_act_resident.valid     := act_on && g_write
   io.scaleMem_write_act_resident.bits.addr := head.act_off + cur.off + (dq_g << 3)
   io.scaleMem_write_act_resident.bits.data := cur.data.asTypeOf(Vec(gran, UInt(64.W)))(dq_g)
-  assert(!(act_on && g_mask =/= 0.U && g_mask =/= "hff".U), "resident scales: partial 8-byte granule (M not a multiple of 8)")
-  val g_step  = act_on && (g_mask === 0.U || io.scaleMem_write_act_resident.fire)
+  assert(!(act_on && g_write && !g_full), "resident scales: partial 8-byte granule (M not a multiple of 8)")
+  val g_step  = act_on && (!g_write || io.scaleMem_write_act_resident.fire)
   val put_ok  = dq_put || io.scaleMem_write.fire
   val act_ok  = !head.resident || dq_gend || (g_step && dq_g === (gran - 1).U)
   val slot_ok = scale_q.io.deq.valid && (!head.v(dq_k) || (put_ok && act_ok))
@@ -652,7 +670,7 @@ class MxRequantizer[T <: Data](
   }
   scale_q.io.deq.ready := slot_ok && dq_k === (numOutBlocks - 1).U
 
-  io.scale_flush_busy := scale_q.io.deq.valid || st_mask.map(_ =/= 0.U).reduce(_ || _)
+  io.scale_flush_busy := scale_q.io.deq.valid || st_part.asUInt.orR
 
   when(io.scale_mem_counter_reset_flag) {
     lin_m := 0.U; lin_b := 0.U
